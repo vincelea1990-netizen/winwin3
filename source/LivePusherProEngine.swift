@@ -854,8 +854,8 @@ public class LPPEngine: NSObject {
                     let frameInHost = host.convert(pageFrame, from: win)
                     view.frame = frameInHost
                     NSLog("[LivePusherPro] 预览坐标 window=%@ host=%@ converted=%@",
-                          NSStringFromCGRect(pageFrame), NSStringFromCGRect(host.bounds),
-                          NSStringFromCGRect(frameInHost))
+                          LPPEngine.rectString(pageFrame), LPPEngine.rectString(host.bounds),
+                          LPPEngine.rectString(frameInHost))
                 }
                 host.insertSubview(container, at: 0)
                 // 页面容器若是白色不透明底，会把下面的相机整块盖住 → 沿途全部清成透明
@@ -878,7 +878,7 @@ public class LPPEngine: NSObject {
                 self.previewHost = host
                 self.startClearBgTimer()
                 NSLog("[LivePusherPro] 预览层挂到 %@ frame=%@ 清白底 %d 个 %@",
-                      NSStringFromClass(type(of: host)), NSStringFromCGRect(view.frame), cleared.count, cleared.prefix(5).joined(separator: ","))
+                      NSStringFromClass(type(of: host)), LPPEngine.rectString(view.frame), cleared.count, cleared.prefix(5).joined(separator: ","))
                 self.postState("preview", 0,
                                "host=" + NSStringFromClass(type(of: host)) + " cleared=" + String(cleared.count)
                                + " " + cleared.prefix(4).joined(separator: ","))
@@ -995,6 +995,14 @@ public class LPPEngine: NSObject {
             return c[1] > 0.5 && c[0] > 0.90
         }
         return false
+    }
+
+    /// 日志用的 CGRect 格式化。iOS 26 SDK 里 NSStringFromCGRect 被 Swift importer 判为
+    /// obsoleted（报错 'has been replaced by NSCoder.string(for:)'），这里用纯 Swift 实现，
+    /// 避开 SDK 版本差异；输出 {{x,y},{w,h}}，与之前的 NSStringFromCGRect 格式一致。
+    @nonobjc static func rectString(_ r: CGRect) -> String {
+        return String(format: "{{%.1f,%.1f},{%.1f,%.1f}}",
+                      r.origin.x, r.origin.y, r.size.width, r.size.height)
     }
 
     @nonobjc static func deepestVisibleView(_ vc: UIViewController?) -> UIView? {
