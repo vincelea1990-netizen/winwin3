@@ -1,8 +1,9 @@
 # Codemagic 配置（推荐：免费档 Mac mini M2，500 分钟/月，无需抢 GitHub Actions 的 runner）
 # 本文件已在仓库根目录，Codemagic 会自动识别。
 # 用法：把整个文件夹推到 Git 仓库 → Codemagic Add application 选该仓库 → Start new build 选 ios-framework
-# 排队提示：2026-12 时 Xcode 27.x 镜像池排队明显，26.3–26.6 池有容量，故这里固定 26.4。
-#           若仍排队，把 xcode 改成 26.5/26.3，或把 instance_type 改成 mac_mini_m4（$0.114/分钟）。
+# 排队提示：2026-12 时 Xcode 27.x 镜像池排队明显；26.4 池实测也会满（All machines are busy）。
+#           这里固定 26.5。若仍排队，改成 26.3/26.6；或把 instance_type 改成 mac_mini_m4
+#           （仅对已启用计费的账号开放，$0.114/分钟）。等待期间不消耗构建分钟数。
 
 workflows:
   ios-framework:
