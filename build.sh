@@ -71,19 +71,38 @@ rm -rf LivePusherPro.xcodeproj build pkg
 xcodegen generate
 
 # ---------- 4. 编译 ----------
-set -o pipefail
-xcodebuild build \
-  -project LivePusherPro.xcodeproj \
-  -scheme LivePusherPro \
-  -configuration Release \
-  -sdk iphoneos \
-  -destination 'generic/platform=iOS' \
-  -derivedDataPath build \
-  ARCHS=arm64 \
-  ONLY_ACTIVE_ARCH=NO \
-  CODE_SIGNING_ALLOWED=NO \
-  CODE_SIGNING_REQUIRED=NO \
-  ENABLE_USER_SCRIPT_SANDBOXING=NO
+# Swift 6.3.x (Xcode 26.x) 在 -O 下编译 HaishinKit 1.9.9 的 AudioNode.init(format:)
+# 会触发 CopyPropagation ownership verifier 崩溃（"Found ownership error?!"），
+# 属编译器 bug 而非源码错误（Swift issue #91756 / #90614，Xcode 26.3/26.5/26.6 均受影响）。
+# 官方验证 -Onone 可编过；万一仍遇到，自动追加 -enable-copy-propagation=false 重试一次。
+mkdir -p build
+BUILD_LOG="build/xcodebuild.log"
+run_xcodebuild() {
+  xcodebuild build \
+    -project LivePusherPro.xcodeproj \
+    -scheme LivePusherPro \
+    -configuration Release \
+    -sdk iphoneos \
+    -destination 'generic/platform=iOS' \
+    -derivedDataPath build \
+    ARCHS=arm64 \
+    ONLY_ACTIVE_ARCH=NO \
+    CODE_SIGNING_ALLOWED=NO \
+    CODE_SIGNING_REQUIRED=NO \
+    ENABLE_USER_SCRIPT_SANDBOXING=NO \
+    SWIFT_OPTIMIZATION_LEVEL=-Onone \
+    "$@" 2>&1 | tee "$BUILD_LOG"
+}
+
+if ! run_xcodebuild; then
+  if grep -q "Found ownership error" "$BUILD_LOG"; then
+    echo "== 检测到 Swift 编译器 CopyPropagation bug，禁用该优化后重试 =="
+    run_xcodebuild OTHER_SWIFT_FLAGS='-Xfrontend -enable-copy-propagation=false' || exit 1
+  else
+    echo "::error::xcodebuild 失败（非已知编译器 bug），请查看上方日志"
+    exit 1
+  fi
+fi
 
 # ---------- 5. 自检 + 打包 ----------
 OUT="build/Build/Products/Release-iphoneos"
