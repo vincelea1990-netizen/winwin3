@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+#
+# LivePusherPro iOS framework 一键编译
+# 适用：任意 macOS 机器（本机 / 云 Mac / CI 的 macOS runner），Xcode 15.2+
+# 产出：本目录下 livepusherpro-ios.zip（含 ios/ 与 package.json）
+#
+# 用法：chmod +x build.sh && ./build.sh
+#
+set -euo pipefail
+
+cd "$(dirname "$0")"
+ROOT="$(pwd)"
+echo "== 构建目录: $ROOT =="
+
+# ---------- 0. 环境前置 ----------
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "::error::iOS framework 只能在 macOS + Xcode 上编译（Apple 工具链授权限制）"
+  exit 1
+fi
+if ! command -v xcodebuild >/dev/null 2>&1; then
+  echo "::error::找不到 xcodebuild，请先安装 Xcode 并运行 sudo xcode-select -s /Applications/Xcode.app"
+  exit 1
+fi
+
+XCODE_VER="$(xcodebuild -version | head -1 | awk '{print $2}')"
+MAJOR="$(echo "$XCODE_VER" | cut -d. -f1)"
+MINOR="$(echo "$XCODE_VER" | cut -d. -f2)"
+# HaishinKit 1.9.x 的 Package.swift 声明了 .visionOS(.v1)，manifest 需要 Xcode 15.2+
+if [ "$MAJOR" -lt 15 ] || { [ "$MAJOR" -eq 15 ] && [ "$MINOR" -lt 2 ]; }; then
+  echo "::error::Xcode $XCODE_VER 太旧，需要 15.2+（HaishinKit 1.9.x 的 Package.swift 含 .visionOS(.v1)）"
+  exit 1
+fi
+echo "Xcode $XCODE_VER"
+
+if ! xcodebuild -showsdks 2>/dev/null | grep -q iphoneos; then
+  echo "== 本机没有 iOS SDK，尝试下载（可能较慢）=="
+  sudo xcodebuild -downloadPlatform iOS || true
+fi
+xcodebuild -showsdks | grep -i iphoneos || {
+  echo "::error::找不到 iOS SDK"; exit 1; }
+
+# ---------- 1. 检查输入文件 ----------
+for f in project.yml package.json ci-include/DCUniModule.h \
+         source/LivePusherProEngine.swift source/LivePusherProBeauty.swift \
+         source/LivePusherProModule.h source/LivePusherProModule.m; do
+  [ -f "$f" ] || { echo "::error::缺少文件 $f"; exit 1; }
+done
+echo "输入文件齐全（7 个）"
+
+# ---------- 2. 安装 XcodeGen ----------
+if command -v xcodegen >/dev/null 2>&1; then
+  echo "已安装 xcodegen: $(xcodegen --version 2>/dev/null || echo unknown)"
+elif command -v brew >/dev/null 2>&1 && brew install xcodegen >/dev/null 2>&1; then
+  echo "brew 安装 xcodegen 完成: $(xcodegen --version 2>/dev/null || echo unknown)"
+else
+  echo "brew 不可用或安装失败，改用 XcodeGen 2.43.0 官方二进制"
+  curl -fsSL -o /tmp/xcodegen.zip \
+    https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip
+  rm -rf /tmp/xg && mkdir -p /tmp/xg
+  unzip -q -o /tmp/xcodegen.zip -d /tmp/xg
+  BIN="$(find /tmp/xg -name xcodegen -type f -perm +111 | head -1)"
+  [ -n "$BIN" ] || { echo "::error::xcodegen 二进制解压失败"; exit 1; }
+  export PATH="$(dirname "$BIN"):$PATH"
+  "$BIN" --version
+fi
+command -v xcodegen >/dev/null 2>&1 || { echo "::error::xcodegen 不可用"; exit 1; }
+
+# ---------- 3. 生成 Xcode 工程 ----------
+# SPM 会按 project.yml 的 exactVersion: "1.9.9" 拉取 HaishinKit，需要能访问 github.com
+rm -rf LivePusherPro.xcodeproj build pkg
+xcodegen generate
+
+# ---------- 4. 编译 ----------
+set -o pipefail
+xcodebuild build \
+  -project LivePusherPro.xcodeproj \
+  -scheme LivePusherPro \
+  -configuration Release \
+  -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
+  -derivedDataPath build \
+  ARCHS=arm64 \
+  ONLY_ACTIVE_ARCH=NO \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  ENABLE_USER_SCRIPT_SANDBOXING=NO
+
+# ---------- 5. 自检 + 打包 ----------
+OUT="build/Build/Products/Release-iphoneos"
+echo "== 产物目录 =="
+ls -la "$OUT"
+mkdir -p pkg/ios
+cp -R "$OUT/LivePusherPro.framework" pkg/ios/
+if [ -d "$OUT/HaishinKit.framework" ]; then
+  cp -R "$OUT/HaishinKit.framework" pkg/ios/
+  echo "HaishinKit 为动态库，已一并打包"
+else
+  echo "HaishinKit 为静态库，已链入主 framework"
+fi
+
+BIN="pkg/ios/LivePusherPro.framework/LivePusherPro"
+[ -f "$BIN" ] || { echo "::error::framework 里没有可执行文件"; exit 1; }
+[ -f "pkg/ios/LivePusherPro.framework/Info.plist" ] || {
+  echo "::error::framework 里没有 Info.plist（project.yml 需要 GENERATE_INFOPLIST_FILE: YES）"; exit 1; }
+
+echo "== 架构 ==";        lipo -info "$BIN"
+echo "== 动态依赖 ==";    otool -L "$BIN" | head -20
+echo "== Info.plist ==";  plutil -p pkg/ios/LivePusherPro.framework/Info.plist | head -12
+echo "== 模块类符号 =="
+nm -gU "$BIN" | grep -qi "LivePusherProModule" || {
+  echo "::error::LivePusherProModule 未进入二进制，产物不可用（检查 project.yml 的 sources 路径）"; exit 1; }
+nm -gU "$BIN" | grep -i "LivePusherProModule"
+
+cp package.json pkg/
+rm -f livepusherpro-ios.zip
+( cd pkg && zip -qry ../livepusherpro-ios.zip ios package.json )
+echo ""
+echo "=========================================="
+echo "构建成功: $ROOT/livepusherpro-ios.zip"
+ls -lh livepusherpro-ios.zip
+echo "解压后把 ios/ 覆盖到 nativeplugins/LivePusherPro/ios/，"
+echo "package.json 放到 nativeplugins/LivePusherPro/ 根目录，再制作自定义基座。"
+echo "=========================================="

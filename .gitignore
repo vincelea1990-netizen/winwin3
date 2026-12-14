@@ -1,0 +1,9 @@
+# 编译产物与中间文件，不进版本库
+build/
+pkg/
+LivePusherPro.xcodeproj/
+*.zip
+.DS_Store
+*.xcuserstate
+xcuserdata/
+DerivedData/

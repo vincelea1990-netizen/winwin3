@@ -1,0 +1,45 @@
+name: LivePusherPro
+options:
+  bundleIdPrefix: cc.livehub
+  deploymentTarget:
+    iOS: "13.0"
+  createIntermediateGroups: true
+
+packages:
+  HaishinKit:
+    url: https://github.com/shogo4405/HaishinKit.swift
+    # 代码用的是 1.9.x 的 IOStreamDelegate / VideoCodecSettings API。
+    # 1.9.9 是 1.9 系列最后一个正式 tag，API 与 1.9.0 完全兼容且包含系列内全部修复。
+    # 不要升 2.x：2.0.0 起 Package.swift 的 target 目录换成 HKStream/Mixer/Network/View，属于破坏性重构。
+    exactVersion: "1.9.9"
+
+targets:
+  LivePusherPro:
+    type: framework
+    platform: iOS
+    # 路径相对 project.yml 所在目录；源文件实际都在 source/ 下，
+    # 写成裸文件名会触发 XcodeGen 的 missing path check，xcodegen generate 直接失败
+    sources:
+      - source/LivePusherProEngine.swift
+      - source/LivePusherProBeauty.swift
+      - source/LivePusherProModule.h
+      - source/LivePusherProModule.m
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cc.livehub.livepusherpro
+        PRODUCT_NAME: LivePusherPro
+        DEFINES_MODULE: YES
+        # XcodeGen 不会为 framework 自动生成 Info.plist；显式开这个，保证产物是完整 bundle
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        ENABLE_BITCODE: NO
+        BUILD_LIBRARY_FOR_DISTRIBUTION: NO
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/ci-include
+        OTHER_LDFLAGS:
+          - "-undefined"
+          - "dynamic_lookup"
+    dependencies:
+      - package: HaishinKit
+        product: HaishinKit

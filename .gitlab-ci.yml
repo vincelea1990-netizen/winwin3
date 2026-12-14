@@ -1,0 +1,19 @@
+# GitLab.com SaaS macOS runner 配置（备选）
+# 限制：仅 Premium / Ultimate 可用，macOS hosted runner 目前仍是 beta；Free 套餐不能用 macOS runner。
+# 用法：把本文件放到仓库根目录并改名为 .gitlab-ci.yml，推送后自动触发（或手动 Run pipeline）。
+# 计费：saas-macos-medium-m1 的 compute factor 是 6，即 1 实际分钟扣 6 计算分钟。
+
+build-ios-framework:
+  tags:
+    - saas-macos-medium-m1
+  image: macos-26-xcode-26
+  stage: build
+  timeout: 75m
+  script:
+    - chmod +x ./build.sh
+    - ./build.sh
+  artifacts:
+    name: livepusherpro-ios
+    paths:
+      - livepusherpro-ios.zip
+    expire_in: 30 days
