@@ -123,12 +123,29 @@ BIN="pkg/ios/LivePusherPro.framework/LivePusherPro"
   echo "::error::framework 里没有 Info.plist（project.yml 需要 GENERATE_INFOPLIST_FILE: YES）"; exit 1; }
 
 echo "== 架构 ==";        lipo -info "$BIN"
-echo "== 动态依赖 ==";    otool -L "$BIN" | head -20
-echo "== Info.plist ==";  plutil -p pkg/ios/LivePusherPro.framework/Info.plist | head -12
+echo "== 动态依赖 ==";    otool -L "$BIN" > build/otool.txt; head -20 build/otool.txt
+echo "== Info.plist ==";  plutil -p pkg/ios/LivePusherPro.framework/Info.plist > build/plist.txt; head -12 build/plist.txt
 echo "== 模块类符号 =="
-nm -gU "$BIN" | grep -qi "LivePusherProModule" || {
-  echo "::error::LivePusherProModule 未进入二进制，产物不可用（检查 project.yml 的 sources 路径）"; exit 1; }
-nm -gU "$BIN" | grep -i "LivePusherProModule"
+# 脚本开了 pipefail，绝不能写 `nm ... | grep -q ...`：grep 命中后提前退出，
+# nm 写剩余输出时收到 SIGPIPE(141)，整条管道按失败算，会把"符号其实存在"误判成缺失。
+# 一律先落盘再 grep；同理 otool/plutil 也不再接 head 管道。
+nm -gU "$BIN" > build/nm-gU.txt 2>/dev/null || true
+nm -a  "$BIN" > build/nm-all.txt 2>/dev/null || true
+strings "$BIN" > build/strings.txt 2>/dev/null || true
+if grep -qi "LivePusherProModule" build/nm-gU.txt; then
+  grep -i -m 10 "LivePusherProModule" build/nm-gU.txt
+elif grep -qFi '_OBJC_CLASS_$_LivePusherProModule' build/nm-all.txt; then
+  echo "类符号为 private-external（Xcode 26 新链接器），类仍在二进制中："
+  grep -i -m 10 "LivePusherProModule" build/nm-all.txt
+elif grep -qi "LivePusherProModule" build/strings.txt; then
+  echo "警告：nm 未见类符号，但 ObjC 类名在二进制中（宿主按类名 NSClassFromString 查找）"
+  grep -i -m 5 "LivePusherProModule" build/strings.txt
+else
+  echo "::error::LivePusherProModule 未进入二进制，产物不可用（检查 project.yml 的 sources 路径）"
+  echo "== 诊断：nm -gU 前 30 行 =="; head -30 build/nm-gU.txt
+  echo "== 诊断：源码是否参与编译 =="; grep -c "LivePusherProModule.m" "$BUILD_LOG" || true
+  exit 1
+fi
 
 cp package.json pkg/
 rm -f livepusherpro-ios.zip
