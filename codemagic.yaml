@@ -1,0 +1,20 @@
+# Codemagic 配置（推荐：免费档 Mac mini M2，500 分钟/月，无需抢 GitHub Actions 的 runner）
+# 用法：把这个文件放到仓库根目录并命名为 codemagic.yaml，
+#       在 Codemagic 里 Add application → 选仓库 → 选 "codemagic.yaml" 配置 → Start new build
+# 排队提示：2026-12 时 Xcode 27.x 镜像池排队明显，26.3–26.6 池有容量，故这里固定 26.4。
+#           若仍排队，把 xcode 改成 26.5/26.3，或把 instance_type 改成 mac_mini_m4（$0.114/分钟）。
+
+workflows:
+  ios-framework:
+    name: LivePusherPro iOS Framework
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: 26.4
+    scripts:
+      - name: 编译 framework（环境检查 / xcodegen / xcodebuild / 自检 / 打包）
+        script: |
+          chmod +x ./build.sh
+          ./build.sh
+    artifacts:
+      - livepusherpro-ios.zip
