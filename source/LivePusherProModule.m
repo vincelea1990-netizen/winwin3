@@ -24,9 +24,11 @@
 - (void)setExposureBias:(float)bias completion:(void (^)(NSDictionary *))completion;
 - (void)setTorch:(BOOL)on completion:(void (^)(NSDictionary *))completion;
 - (void)setMuted:(BOOL)muted;
+- (void)setMirror:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
 - (void)setVideoConfig:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
 - (void)setBeauty:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
 - (void)setQuality:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
+- (void)setFramePreset:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
 - (NSDictionary *)status;
 @end
 
@@ -138,6 +140,13 @@ UNI_EXPORT_METHOD(@selector(setTorch:callback:))
     }];
 }
 
+UNI_EXPORT_METHOD(@selector(setMirror:callback:))
+- (void)setMirror:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
+    [[LPPEngine shared] setMirror:(options ?: @{}) completion:^(NSDictionary<NSString *,id> *result) {
+        if (callback) callback(result, NO);
+    }];
+}
+
 UNI_EXPORT_METHOD(@selector(setMuted:callback:))
 - (void)setMuted:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
     BOOL muted = [options[@"muted"] boolValue];
@@ -164,6 +173,13 @@ UNI_EXPORT_METHOD(@selector(setBeauty:callback:))
 UNI_EXPORT_METHOD(@selector(setQuality:callback:))
 - (void)setQuality:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
     [[LPPEngine shared] setQuality:(options ?: @{}) completion:^(NSDictionary<NSString *,id> *result) {
+        if (callback) callback(result, NO);
+    }];
+}
+
+UNI_EXPORT_METHOD(@selector(setFramePreset:callback:))
+- (void)setFramePreset:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
+    [[LPPEngine shared] setFramePreset:(options ?: @{}) completion:^(NSDictionary<NSString *,id> *result) {
         if (callback) callback(result, NO);
     }];
 }

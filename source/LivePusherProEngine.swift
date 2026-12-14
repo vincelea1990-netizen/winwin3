@@ -13,41 +13,61 @@ import UIKit
 import VideoToolbox
 import HaishinKit
 
-/// 三档清晰度：超清 / 高清 / 流畅（放在类外，避免 @objcMembers 推断）
+/// Native encoder tiers used by both named presets and adaptive bitrate logic.
 public enum LPPQuality: String {
-    case superHD = "super"
-    case high = "high"
-    case smooth = "smooth"
+    case smooth = "s720p"
+    case smooth30 = "s720p30"
+    case high = "s1080p24"
+    case superHD = "s1080p30"
+    case detail = "s1080p30h"
+    case action60 = "s1080p60"
+    case uhd4k = "s4k30"
 
     var spec: (width: Int, height: Int, fps: Int, bitrate: Int) {
         switch self {
+        case .smooth: return (720, 1280, 24, 1500)
+        case .smooth30: return (720, 1280, 30, 2500)
+        case .high: return (1080, 1920, 24, 3000)
         case .superHD: return (1080, 1920, 30, 5000)
-        case .high:    return (1080, 1920, 24, 3000)
-        case .smooth:  return (720, 1280, 24, 2000)
+        case .detail: return (1080, 1920, 30, 8000)
+        case .action60: return (1080, 1920, 60, 8000)
+        case .uhd4k: return (2160, 3840, 30, 16000)
         }
     }
 
     var lower: LPPQuality? {
         switch self {
+        case .smooth: return nil
+        case .smooth30: return .smooth
+        case .high: return .smooth30
         case .superHD: return .high
-        case .high:    return .smooth
-        case .smooth:  return nil
+        case .detail: return .superHD
+        case .action60: return .detail
+        case .uhd4k: return .action60
         }
     }
 
     var higher: LPPQuality? {
         switch self {
-        case .superHD: return nil
-        case .high:    return .superHD
-        case .smooth:  return .high
+        case .smooth: return .smooth30
+        case .smooth30: return .high
+        case .high: return .superHD
+        case .superHD: return .detail
+        case .detail: return .action60
+        case .action60: return .uhd4k
+        case .uhd4k: return nil
         }
     }
 
     var label: String {
         switch self {
-        case .superHD: return "超清"
-        case .high:    return "高清"
-        case .smooth:  return "流畅"
+        case .smooth: return "720p24 省流"
+        case .smooth30: return "720p30 流畅"
+        case .high: return "1080p24 高清"
+        case .superHD: return "1080p30 超清"
+        case .detail: return "1080p30 高码率"
+        case .action60: return "1080p60 高帧"
+        case .uhd4k: return "4K30"
         }
     }
 }
@@ -96,9 +116,14 @@ public class LPPEngine: NSObject {
     private var videoHeight: Int = 1920
     private var fps: Int = 30
     private var bitrateKbps: Int = 8000
+    private var currentFramePreset = "s1080p24"
+    private var previewMirror = false
+    private var streamMirror = false
 
     private var focusLocked = false
     private var exposureTimer: Timer?
+    // Torch 与曝光保护会修改同一 AVCaptureDevice；统一排队，避免并发抢设备配置锁。
+    private let cameraConfigQueue = DispatchQueue(label: "cc.livehub.lpp.camera-config")
     /// 推流用的图像格式描述（避免每帧重建）
     @nonobjc private var videoFormatDescription: CMVideoFormatDescription?
 
@@ -320,6 +345,13 @@ public class LPPEngine: NSObject {
             self.reconnectAttempts = 0
             self.isPushing = false
             self.capture.onFrame = nil
+            // Turn the physical torch off on the same serialized queue before stopping capture.
+            self.cameraConfigQueue.sync {
+                if let device = self.currentDevice, device.hasTorch {
+                    do { try device.lockForConfiguration(); device.torchMode = .off; device.unlockForConfiguration() }
+                    catch { NSLog("[LivePusherPro] 停止采集时关闭补光灯失败: %@", error.localizedDescription) }
+                }
+            }
             self.capture.stop()
             self.stream?.close()
             self.connection?.close()
@@ -346,14 +378,23 @@ public class LPPEngine: NSObject {
 
     // MARK: - 清晰度控制
 
-    /// 切换清晰度档位。level: super / high / smooth；auto: 是否允许网络差时自动降档
+    /// 切换清晰度档位。level: s720p / s720p30 / s1080p24 / s1080p30 等；auto: 是否允许网络差时自动降档
     public func setQuality(_ cfg: [String: Any], completion: @escaping ([String: Any]) -> Void) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            if let raw = cfg["level"] as? String, let level = LPPQuality(rawValue: raw) {
-                self.desiredQuality = level
-                self.lastQualityChange = Date()
-                self.applyQuality(level)
+            if let raw = cfg["level"] as? String {
+                let level: LPPQuality?
+                switch raw {
+                case "smooth": level = .smooth
+                case "high": level = .high
+                case "super": level = .superHD
+                default: level = LPPQuality(rawValue: raw)
+                }
+                if let level = level {
+                    self.desiredQuality = level
+                    self.lastQualityChange = Date()
+                    self.applyQuality(level)
+                }
             }
             if let a = cfg["auto"] as? NSNumber {
                 self.autoQuality = a.boolValue
@@ -373,6 +414,57 @@ public class LPPEngine: NSObject {
         }
     }
 
+    /// Apply the selected native capture and encoder profile.
+    public func setFramePreset(_ options: [String: Any], completion: @escaping ([String: Any]) -> Void) {
+        let name = options["preset"] as? String ?? "s1080p24"
+        let tier: LPPQuality
+        switch name {
+        case "s720p": tier = .smooth
+        case "s720p30": tier = .smooth30
+        case "s1080p24", "lowLight": tier = .high
+        case "s1080p30": tier = .superHD
+        case "s1080p30h": tier = .detail
+        case "s1080p60": tier = .action60
+        case "s4k30": tier = .uhd4k
+        default:
+            DispatchQueue.main.async { completion(["code": -1, "msg": "未知画质档位", "preset": name]) }
+            return
+        }
+        var profile = tier.spec
+        if name == "lowLight" { profile = (1080, 1920, 24, 3500) }
+        if let device = currentDevice {
+            let targetShort = min(profile.width, profile.height)
+            let supported = device.formats.contains { format in
+                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                let short = min(Int(dims.width), Int(dims.height))
+                return short == targetShort && format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(profile.fps) && $0.minFrameRate <= Double(profile.fps) }
+            }
+            guard supported else {
+                DispatchQueue.main.async { completion(["code": -2, "msg": "当前摄像头不支持该分辨率/帧率，请选择较低档位", "preset": name, "supported": false]) }
+                return
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.currentFramePreset = name
+            self.videoWidth = profile.width; self.videoHeight = profile.height
+            self.fps = profile.fps; self.bitrateKbps = profile.bitrate
+            self.activeQuality = tier; self.desiredQuality = tier
+            if let value = options["auto"] as? NSNumber { self.autoQuality = value.boolValue }
+            self.applyVideoSettings(); self.startQualityTimer()
+            self.cameraConfigQueue.async { [weak self] in
+                guard let self = self else { return }
+                if let device = self.currentDevice {
+                    do { try device.lockForConfiguration(); self.applyBestFormat(device); device.unlockForConfiguration() }
+                    catch { NSLog("[LivePusherPro] 画质档位采集格式调整失败: %@", error.localizedDescription) }
+                }
+                let actual = ["code": 0, "preset": name, "width": self.videoWidth, "height": self.videoHeight,
+                             "fps": self.fps, "bitrate": self.bitrateKbps, "auto": self.autoQuality] as [String: Any]
+                DispatchQueue.main.async { completion(actual) }
+            }
+        }
+    }
+
     /// 套用某个档位的分辨率 / 帧率 / 码率，并同步重选采集格式
     private func applyQuality(_ quality: LPPQuality) {
         let spec = quality.spec
@@ -383,11 +475,11 @@ public class LPPEngine: NSObject {
         activeQuality = quality
         applyVideoSettings()
         if let device = currentDevice {
-            do {
-                try device.lockForConfiguration()
-                applyBestFormat(device)
-                device.unlockForConfiguration()
-            } catch { }
+            cameraConfigQueue.async { [weak self, weak device] in
+                guard let self = self, let device = device else { return }
+                do { try device.lockForConfiguration(); self.applyBestFormat(device); device.unlockForConfiguration() }
+                catch { NSLog("[LivePusherPro] 自适应画质格式调整失败: %@", error.localizedDescription) }
+            }
         }
     }
 
@@ -409,16 +501,25 @@ public class LPPEngine: NSObject {
         guard activeQuality != desiredQuality else { return }
         guard Date().timeIntervalSince(lastQualityChange) > 60 else { return }
         guard let higher = activeQuality.higher else { return }
-        // 不超过主播选的目标档
-        let allowed: LPPQuality
-        if desiredQuality == .smooth { allowed = .smooth }
-        else if desiredQuality == .high { allowed = (higher == .superHD) ? .high : higher }
-        else { allowed = higher }
+        var allowed = higher
+        if qualityRank(allowed) > qualityRank(desiredQuality) { allowed = desiredQuality }
         guard allowed != activeQuality else { return }
         lastQualityChange = Date()
         applyQuality(allowed)
         NSLog("[LivePusherPro] 网络恢复，升到 %@ %dkbps", allowed.label, bitrateKbps)
         postState("quality", 0, "\(allowed.rawValue)|\(bitrateKbps)")
+    }
+
+    private func qualityRank(_ quality: LPPQuality) -> Int {
+        switch quality {
+        case .smooth: return 0
+        case .smooth30: return 1
+        case .high: return 2
+        case .superHD: return 3
+        case .detail: return 4
+        case .action60: return 5
+        case .uhd4k: return 6
+        }
     }
 
     private func startQualityTimer() {
@@ -462,76 +563,50 @@ public class LPPEngine: NSObject {
     // MARK: - 相机控制
 
     public func switchCamera(_ completion: @escaping ([String: Any]) -> Void) {
-        DispatchQueue.main.async { [weak self] in
+        cameraConfigQueue.async { [weak self] in
             guard let self = self else { return }
-            let target: AVCaptureDevice.Position = (self.currentPosition == .back) ? .front : .back
+            let target: AVCaptureDevice.Position = self.currentPosition == .back ? .front : .back
             do {
+                if let old = self.currentDevice, old.hasTorch, old.torchMode != .off {
+                    try old.lockForConfiguration(); old.torchMode = .off; old.unlockForConfiguration()
+                }
                 try self.attachCamera(position: target)
-                self.currentPosition = target
-                self.focusLocked = false
-                if target == .front { self.setTorchInternal(false) }
+                self.currentPosition = target; self.focusLocked = false
                 self.configureContinuousAutofocus()
-                completion(["code": 0, "msg": target == .front ? "front" : "back"])
-            } catch {
-                completion(["code": -1, "msg": error.localizedDescription])
-            }
+                DispatchQueue.main.async { completion(["code": 0, "msg": target == .front ? "front" : "back"]) }
+            } catch { DispatchQueue.main.async { completion(["code": -1, "msg": error.localizedDescription]) } }
         }
     }
 
     public func setZoom(_ factor: CGFloat, completion: @escaping ([String: Any]) -> Void) {
-        guard let device = currentDevice else {
-            completion(["code": -1, "msg": "设备未就绪"]); return
-        }
-        let range = zoomRange(for: device)
-        let clamped = min(max(factor, range.min), range.max)
-        do {
-            try device.lockForConfiguration()
-            device.videoZoomFactor = clamped
-            device.unlockForConfiguration()
-            completion(["code": 0, "zoom": Double(clamped)])
-        } catch {
-            completion(["code": -1, "msg": "变焦失败：\(error.localizedDescription)"])
+        cameraConfigQueue.async { [weak self] in
+            guard let self = self, let device = self.currentDevice else { DispatchQueue.main.async { completion(["code": -1, "msg": "设备未就绪"]) }; return }
+            let range = self.zoomRange(for: device); let clamped = min(max(factor, range.min), range.max)
+            do { try device.lockForConfiguration(); defer { device.unlockForConfiguration() }; device.videoZoomFactor = clamped
+                DispatchQueue.main.async { completion(["code": 0, "zoom": Double(clamped)]) }
+            } catch { DispatchQueue.main.async { completion(["code": -1, "msg": "变焦失败：\(error.localizedDescription)"]) } }
         }
     }
 
     public func getZoomRange(_ completion: @escaping ([String: Any]) -> Void) {
-        guard let device = currentDevice else {
-            completion(["code": -1]); return
+        cameraConfigQueue.async { [weak self] in
+            guard let self = self, let device = self.currentDevice else { DispatchQueue.main.async { completion(["code": -1]) }; return }
+            let r = self.zoomRange(for: device)
+            DispatchQueue.main.async { completion(["code": 0, "min": Double(r.min), "max": Double(r.max), "optical": Double(r.optical), "factor": Double(device.videoZoomFactor)]) }
         }
-        let r = zoomRange(for: device)
-        completion([
-            "code": 0,
-            "min": Double(r.min),
-            "max": Double(r.max),
-            "optical": Double(r.optical),
-            "factor": Double(device.videoZoomFactor)
-        ])
     }
 
     /// 点击对焦，x / y 为 0~1 归一化坐标
     public func tapFocus(x: CGFloat, y: CGFloat, completion: @escaping ([String: Any]) -> Void) {
-        guard let device = currentDevice else {
-            completion(["code": -1, "msg": "设备未就绪"]); return
-        }
-        do {
-            try device.lockForConfiguration()
-            if device.isFocusPointOfInterestSupported {
-                device.focusPointOfInterest = CGPoint(x: min(max(x, 0), 1), y: min(max(y, 0), 1))
-                device.focusMode = .autoFocus
-            }
-            if device.isExposurePointOfInterestSupported {
-                device.exposurePointOfInterest = device.focusPointOfInterest
-                device.exposureMode = .autoExpose
-            }
-            device.unlockForConfiguration()
-            focusLocked = true
-            // 1.5 秒后转回连续对焦，避免珠宝移动后一直虚
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                self?.configureContinuousAutofocus()
-            }
-            completion(["code": 0])
-        } catch {
-            completion(["code": -1, "msg": error.localizedDescription])
+        cameraConfigQueue.async { [weak self] in
+            guard let self = self, let device = self.currentDevice else { DispatchQueue.main.async { completion(["code": -1, "msg": "设备未就绪"]) }; return }
+            do { try device.lockForConfiguration(); defer { device.unlockForConfiguration() }
+                if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = CGPoint(x: min(max(x, 0), 1), y: min(max(y, 0), 1)); device.focusMode = .autoFocus }
+                if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = device.focusPointOfInterest; device.exposureMode = .autoExpose }
+                self.focusLocked = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.configureContinuousAutofocus() }
+                DispatchQueue.main.async { completion(["code": 0]) }
+            } catch { DispatchQueue.main.async { completion(["code": -1, "msg": error.localizedDescription]) } }
         }
     }
 
@@ -541,26 +616,56 @@ public class LPPEngine: NSObject {
     }
 
     public func setExposureBias(_ bias: Float, completion: @escaping ([String: Any]) -> Void) {
-        guard let device = currentDevice else {
-            completion(["code": -1]); return
-        }
-        do {
-            try device.lockForConfiguration()
-            if device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
-            }
-            let maxBias = device.maxExposureTargetBias
-            device.setExposureTargetBias(min(max(bias, -maxBias), maxBias), completionHandler: nil)
-            device.unlockForConfiguration()
-            completion(["code": 0, "bias": Double(bias)])
-        } catch {
-            completion(["code": -1, "msg": error.localizedDescription])
+        cameraConfigQueue.async { [weak self] in
+            guard let device = self?.currentDevice else { DispatchQueue.main.async { completion(["code": -1, "msg": "设备未就绪"]) }; return }
+            do { try device.lockForConfiguration(); defer { device.unlockForConfiguration() }
+                if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+                let value = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
+                device.setExposureTargetBias(value, completionHandler: nil)
+                DispatchQueue.main.async { completion(["code": 0, "bias": Double(value)]) }
+            } catch { DispatchQueue.main.async { completion(["code": -1, "msg": error.localizedDescription]) } }
         }
     }
 
     public func setTorch(_ on: Bool, completion: @escaping ([String: Any]) -> Void) {
-        setTorchInternal(on)
-        completion(["code": 0])
+        cameraConfigQueue.async { [weak self] in
+            guard let self = self, let device = self.currentDevice else {
+                DispatchQueue.main.async { completion(["code": -1, "msg": "相机设备未就绪"]) }
+                return
+            }
+            guard device.hasTorch else {
+                DispatchQueue.main.async { completion(["code": -2, "msg": "当前摄像头不支持补光灯"]) }
+                return
+            }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                if on {
+                    guard device.isTorchModeSupported(.on) else {
+                        DispatchQueue.main.async { completion(["code": -3, "msg": "当前设备不支持常亮补光"]) }
+                        return
+                    }
+                    try device.setTorchModeOn(level: 0.55)
+                } else {
+                    device.torchMode = .off
+                }
+                NSLog("[LivePusherPro] 补光灯设置成功 on=%@", on ? "1" : "0")
+                DispatchQueue.main.async { completion(["code": 0, "on": on]) }
+            } catch {
+                NSLog("[LivePusherPro] 补光灯设置失败: %@", error.localizedDescription)
+                DispatchQueue.main.async { completion(["code": -4, "msg": error.localizedDescription]) }
+            }
+        }
+    }
+
+    /// Vue controls the selfie preview and audience stream mirror independently.
+    public func setMirror(_ options: [String: Any], completion: @escaping ([String: Any]) -> Void) {
+        let preview = (options["preview"] as? NSNumber)?.boolValue ?? false
+        let stream = (options["stream"] as? NSNumber)?.boolValue ?? false
+        previewMirror = preview; streamMirror = stream
+        pipeline.update(["mirror": stream])
+        previewView?.setMirrored(preview != stream)
+        DispatchQueue.main.async { completion(["code": 0, "preview": preview, "stream": stream]) }
     }
 
     public func setMuted(_ muted: Bool) {
@@ -572,20 +677,19 @@ public class LPPEngine: NSObject {
     }
 
     public func setVideoConfig(_ cfg: [String: Any], completion: @escaping ([String: Any]) -> Void) {
-        if let w = cfg["width"] as? Int { videoWidth = w }
-        if let h = cfg["height"] as? Int { videoHeight = h }
-        if let f = cfg["fps"] as? Int { fps = f }
-        if let b = cfg["bitrate"] as? Int { bitrateKbps = b }
-        applyVideoSettings()
-        // 分辨率/帧率变了，采集格式要跟着重选，否则又是"编 1080P、采 4K"的浪费
-        if let device = currentDevice {
-            do {
-                try device.lockForConfiguration()
-                applyBestFormat(device)
-                device.unlockForConfiguration()
-            } catch { }
+        cameraConfigQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let w = cfg["width"] as? Int { self.videoWidth = w }
+            if let h = cfg["height"] as? Int { self.videoHeight = h }
+            if let f = cfg["fps"] as? Int { self.fps = f }
+            if let b = cfg["bitrate"] as? Int { self.bitrateKbps = b }
+            self.applyVideoSettings()
+            if let device = self.currentDevice {
+                do { try device.lockForConfiguration(); self.applyBestFormat(device); device.unlockForConfiguration() }
+                catch { NSLog("[LivePusherPro] 画质格式调整失败: %@", error.localizedDescription) }
+            }
+            DispatchQueue.main.async { completion(["code": 0, "width": self.videoWidth, "height": self.videoHeight, "fps": self.fps, "bitrate": self.bitrateKbps]) }
         }
-        completion(["code": 0, "width": videoWidth, "height": videoHeight, "fps": fps, "bitrate": bitrateKbps])
     }
 
     public func status() -> [String: Any] {
@@ -596,10 +700,15 @@ public class LPPEngine: NSObject {
             "height": videoHeight,
             "fps": fps,
             "bitrate": bitrateKbps,
-            "camera": currentPosition == .front ? "front" : "back"
+            "camera": currentPosition == .front ? "front" : "back",
+            "framePreset": currentFramePreset,
+            "previewMirror": previewMirror,
+            "streamMirror": streamMirror
         ]
         if let device = currentDevice { d["zoom"] = Double(device.videoZoomFactor) }
-        d["beauty"] = pipeline.params.dictionary()
+        d["beauty"] = pipeline.settings()
+        // 美颜自检：kernelReady=false 说明 metallib 没进包，美颜根本没在跑
+        d["beautyDiag"] = pipeline.diagnostics()
         d["quality"] = [
             "level": activeQuality.rawValue,
             "desired": desiredQuality.rawValue,
@@ -726,52 +835,47 @@ public class LPPEngine: NSObject {
         var best: AVCaptureDevice.Format?
         var bestScore = Int.max
         var fallback: AVCaptureDevice.Format?
-        var fallbackScore = 0
+        var fallbackScore = Int.min
 
-        for f in device.formats {
-            let dims = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+        for format in device.formats {
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let short = min(Int(dims.width), Int(dims.height))
-            let maxFPS = f.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
-
+            let maxFPS = format.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
             if short <= targetShort {
-                // 兜底：不超过目标的格式里取最大的
                 let score = short * 1000 + Int(maxFPS)
-                if score > fallbackScore {
-                    fallbackScore = score
-                    fallback = f
-                }
+                if score > fallbackScore { fallbackScore = score; fallback = format }
             }
             guard short == targetShort, short >= 720 else { continue }
-            guard maxFPS >= Double(fps) - 1 else { continue }
-            // 短边完全匹配时，帧率越贴近目标越好（不取 60/120 这种浪费算力的）
+            guard format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps) }) else { continue }
             let score = Int(abs(maxFPS - Double(fps)) * 10)
-            if score < bestScore {
-                bestScore = score
-                best = f
-            }
+            if score < bestScore { bestScore = score; best = format }
         }
 
         guard let chosen = best ?? fallback else { return }
         device.activeFormat = chosen
-        let maxFPS = chosen.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30
-        let want = min(Double(fps), maxFPS)
-        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(want))
-        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(want))
+        let ranges = chosen.videoSupportedFrameRateRanges
+        let matching = ranges.first { $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps) }
+        let usableRange = matching ?? ranges.max(by: { $0.maxFrameRate < $1.maxFrameRate })
+        let actualFPS: Double
+        if let range = usableRange { actualFPS = max(range.minFrameRate, min(Double(fps), range.maxFrameRate)) }
+        else { actualFPS = 30 }
+        if actualFPS < Double(fps) {
+            NSLog("[LivePusherPro] 请求帧率 %d，当前传感器格式上限 %.0f fps", fps, actualFPS)
+        }
+        fps = max(1, Int(actualFPS.rounded(.down)))
+        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = duration
     }
 
     private func configureContinuousAutofocus() {
-        guard let device = currentDevice else { return }
-        do {
-            try device.lockForConfiguration()
-            if device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusMode = .continuousAutoFocus
-            }
-            if device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
-            }
-            device.unlockForConfiguration()
-        } catch {
-            NSLog("[LivePusherPro] 连续对焦设置失败: %@", error.localizedDescription)
+        cameraConfigQueue.async { [weak self] in
+            guard let device = self?.currentDevice else { return }
+            do {
+                try device.lockForConfiguration(); defer { device.unlockForConfiguration() }
+                if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+                if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+            } catch { NSLog("[LivePusherPro] 连续对焦设置失败: %@", error.localizedDescription) }
         }
     }
 
@@ -779,31 +883,27 @@ public class LPPEngine: NSObject {
     private func startExposureGuard() {
         stopExposureGuard()
         exposureTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
-            guard let self = self, let device = self.currentDevice else { return }
-            guard device.exposureMode == .continuousAutoExposure else { return }
-            do {
-                try device.lockForConfiguration()
-                if device.exposureTargetOffset > 1.0 {
-                    let target = max(device.exposureTargetOffset * -0.3, -0.6)
-                    device.setExposureTargetBias(Float(target), completionHandler: nil)
+            guard let self = self else { return }
+            self.cameraConfigQueue.async { [weak self] in
+                guard let self = self, let device = self.currentDevice else { return }
+                guard device.exposureMode == .continuousAutoExposure else { return }
+                do {
+                    try device.lockForConfiguration()
+                    defer { device.unlockForConfiguration() }
+                    if device.exposureTargetOffset > 1.0 {
+                        let target = max(device.exposureTargetOffset * -0.3, -0.6)
+                        device.setExposureTargetBias(Float(target), completionHandler: nil)
+                    }
+                } catch {
+                    NSLog("[LivePusherPro] 曝光保护设置失败: %@", error.localizedDescription)
                 }
-                device.unlockForConfiguration()
-            } catch { }
+            }
         }
     }
 
     private func stopExposureGuard() {
         exposureTimer?.invalidate()
         exposureTimer = nil
-    }
-
-    private func setTorchInternal(_ on: Bool) {
-        guard let device = currentDevice, device.hasTorch else { return }
-        do {
-            try device.lockForConfiguration()
-            device.torchMode = on ? .on : .off
-            device.unlockForConfiguration()
-        } catch { }
     }
 
     /// 预览层铺在页面原生视图的最底层：相机先画，nvue 的按钮/文字再盖在上面；
@@ -829,6 +929,7 @@ public class LPPEngine: NSObject {
 
         let requestedFrame = rect.frame
         let view = LPPPreviewView(frame: requestedFrame ?? container.bounds, device: nil)
+        view.setMirrored(previewMirror != streamMirror)
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         if rect.radius > 0 {
             view.layer.cornerRadius = rect.radius
@@ -1110,14 +1211,9 @@ public class LPPEngine: NSObject {
         return sample
     }
 
-    /// 美颜参数（0~1）。珠宝档建议 smooth 0.2~0.35、sharpen 0.4~0.6
     public func setBeauty(_ cfg: [String: Any], completion: @escaping ([String: Any]) -> Void) {
-        if let v = cfg["enabled"] as? NSNumber { pipeline.params.enabled = v.boolValue }
-        if let v = cfg["smooth"] as? NSNumber { pipeline.params.smooth = min(max(v.floatValue, 0), 1) }
-        if let v = cfg["whiten"] as? NSNumber { pipeline.params.whiten = min(max(v.floatValue, 0), 1) }
-        if let v = cfg["rosy"] as? NSNumber { pipeline.params.rosy = min(max(v.floatValue, 0), 1) }
-        if let v = cfg["sharpen"] as? NSNumber { pipeline.params.sharpen = min(max(v.floatValue, 0), 1) }
-        var data = pipeline.params.dictionary()
+        pipeline.update(cfg)
+        var data = pipeline.settings()
         data["code"] = 0
         completion(data)
     }

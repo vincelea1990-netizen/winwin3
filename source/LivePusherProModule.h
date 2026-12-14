@@ -26,11 +26,13 @@
 - (void)setExposure:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 - (void)setTorch:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 - (void)setMuted:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
+- (void)setMirror:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 
 // ---- 参数与状态 ----
 - (void)setVideoConfig:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 - (void)setBeauty:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 - (void)setQuality:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
+- (void)setFramePreset:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 - (void)getStatus:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 
 @end

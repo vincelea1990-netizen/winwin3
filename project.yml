@@ -22,6 +22,7 @@ targets:
     sources:
       - source/LivePusherProEngine.swift
       - source/LivePusherProBeauty.swift
+      - source/LivePusherProBeauty.metal
       - source/LivePusherProModule.h
       - source/LivePusherProModule.m
     settings:
