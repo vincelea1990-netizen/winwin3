@@ -39,13 +39,28 @@ fi
 xcodebuild -showsdks | grep -i iphoneos || {
   echo "::error::找不到 iOS SDK"; exit 1; }
 
+# Xcode 26 起 Metal 工具链拆成独立组件、默认不安装。
+# 本项目含 source/LivePusherProBeauty.metal，缺工具链会直接报：
+#   error: cannot execute tool 'metal' due to missing Metal Toolchain
+# 这里先探测 metal 是否可用，不可用就下载组件（已安装时秒过，不重复下载）。
+if [ "$MAJOR" -ge 26 ]; then
+  if ! xcrun -sdk iphoneos -f metal >/dev/null 2>&1; then
+    echo "== Xcode $XCODE_VER 缺少 Metal 工具链，开始下载 =="
+    xcodebuild -downloadComponent MetalToolchain
+  fi
+  xcrun -sdk iphoneos -f metal >/dev/null 2>&1 || {
+    echo "::error::Metal 工具链仍不可用，请手动执行 xcodebuild -downloadComponent MetalToolchain"; exit 1; }
+  echo "Metal 工具链就绪"
+fi
+
 # ---------- 1. 检查输入文件 ----------
 for f in project.yml package.json ci-include/DCUniModule.h \
          source/LivePusherProEngine.swift source/LivePusherProBeauty.swift \
+         source/LivePusherProBeauty.metal \
          source/LivePusherProModule.h source/LivePusherProModule.m; do
   [ -f "$f" ] || { echo "::error::缺少文件 $f"; exit 1; }
 done
-echo "输入文件齐全（7 个）"
+echo "输入文件齐全（8 个）"
 
 # ---------- 2. 安装 XcodeGen ----------
 if command -v xcodegen >/dev/null 2>&1; then
@@ -121,6 +136,17 @@ BIN="pkg/ios/LivePusherPro.framework/LivePusherPro"
 [ -f "$BIN" ] || { echo "::error::framework 里没有可执行文件"; exit 1; }
 [ -f "pkg/ios/LivePusherPro.framework/Info.plist" ] || {
   echo "::error::framework 里没有 Info.plist（project.yml 需要 GENERATE_INFOPLIST_FILE: YES）"; exit 1; }
+
+# 美颜 Metal kernel 的资源必须随 framework 一起打包。
+# 缺了它运行时 makeDefaultLibrary 会失败并静默退回 memcpy 直通：
+# 画面正常但美颜完全无效，且没有任何报错，极难排查。
+# 这里在构建期直接判失败；运行期另有 kernelReady 自检上报兜底。
+if [ -f "pkg/ios/LivePusherPro.framework/default.metallib" ]; then
+  echo "default.metallib 已打包，大小: $(stat -f%z pkg/ios/LivePusherPro.framework/default.metallib) 字节"
+else
+  echo "::error::framework 缺少 default.metallib，美颜不会生效（检查 project.yml 是否包含 source/LivePusherProBeauty.metal）"
+  exit 1
+fi
 
 echo "== 架构 ==";        lipo -info "$BIN"
 echo "== 动态依赖 ==";    otool -L "$BIN" > build/otool.txt; head -20 build/otool.txt
