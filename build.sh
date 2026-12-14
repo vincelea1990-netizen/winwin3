@@ -42,15 +42,13 @@ xcodebuild -showsdks | grep -i iphoneos || {
 # Xcode 26 起 Metal 工具链拆成独立组件、默认不安装。
 # 本项目含 source/LivePusherProBeauty.metal，缺工具链会直接报：
 #   error: cannot execute tool 'metal' due to missing Metal Toolchain
-# 这里先探测 metal 是否可用，不可用就下载组件（已安装时秒过，不重复下载）。
+# 注意：不能用 `xcrun -f metal` 探测 —— usr/bin/metal 这个 shim 始终存在，
+# 探测会误判成"已就绪"而跳过下载，编译时照样失败。必须直接执行下载命令，
+# 组件已安装时它会立即返回，不会重复下载。
 if [ "$MAJOR" -ge 26 ]; then
-  if ! xcrun -sdk iphoneos -f metal >/dev/null 2>&1; then
-    echo "== Xcode $XCODE_VER 缺少 Metal 工具链，开始下载 =="
-    xcodebuild -downloadComponent MetalToolchain
-  fi
-  xcrun -sdk iphoneos -f metal >/dev/null 2>&1 || {
-    echo "::error::Metal 工具链仍不可用，请手动执行 xcodebuild -downloadComponent MetalToolchain"; exit 1; }
-  echo "Metal 工具链就绪"
+  echo "== 确保 Metal 工具链已安装（Xcode $XCODE_VER 独立组件）=="
+  xcodebuild -downloadComponent MetalToolchain || {
+    echo "::error::Metal 工具链下载失败，请检查网络后重试"; exit 1; }
 fi
 
 # ---------- 1. 检查输入文件 ----------
