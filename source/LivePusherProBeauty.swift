@@ -213,7 +213,8 @@ final class LPPBeautyPipeline {
             guard let self = self else { return }
             defer { self.faceLock.lock(); self.visionRunning = false; self.faceLock.unlock() }
             let request = VNDetectFaceRectanglesRequest()
-            request.maximumObservations = 4
+            // 注意：VNDetectFaceRectanglesRequest 没有 maximumObservations 属性
+            // （那是部分 Vision 请求才有的，写了直接编译失败）。数量在下面用 prefix(4) 限制。
             guard (try? VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]).perform([request])) != nil else {
                 self.faceLock.lock(); self.faceRects = []; self.lastFaceCount = 0; self.faceLock.unlock()
                 return
