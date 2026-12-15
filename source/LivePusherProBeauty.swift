@@ -131,7 +131,9 @@ final class LPPBeautyPipeline {
             "kernelError": kernelError,
             "passthrough": passthroughFrames,
             "gpuFail": gpuFailFrames,
-            "faces": fc
+            "faces": fc,
+            // 遮罩来源：face=人脸椭圆内满强度；skin=没检测到脸，退化为肤色区半强度
+            "maskMode": fc > 0 ? "face" : "skin"
         ]
     }
 

@@ -1,7 +1,45 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Conservative, face-region-only real-time treatment. Coordinates and all controls are supplied by Vue.
+// 珠宝直播美颜 v2（单 pass：读 → 算 → 写）
+// 与 v1 的差别：
+//  1) 磨皮从 1px 十字采样升级为「双尺度 + 边缘保持」双边滤波，1080p 下才看得出效果
+//  2) 无脸时不再直接归零，退化为肤色区域 + 半强度，避免"拉了滑块完全没反应"
+//  3) 美白改成保色相的亮度曲线（按比例放缩 RGB），不再靠加白，暗部不发灰、高光不糊
+//  4) 锐化改为亮度域非锐化掩模，皮肤降权、珠宝满权重，翡翠与金饰的细节能留住
+// 坐标与强度全部由 Vue 传入，kernel 只负责像素运算。
+
+static inline float lumaOf(float4 c) {
+    return dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+// 8 方向双边采样（手写展开，避免局部数组动态下标带来的编译/性能风险）
+// 亮度差越大权重越小，等价于保边模糊：眼睛、金饰边缘不会被抹平。
+#define LPP_TAP(dx, dy)                                                        \
+    {                                                                          \
+        int2 q = clamp(p + int2((dx), (dy)) * r, int2(0, 0), hi);               \
+        float4 s = float4(src.read(uint2(q)));                                  \
+        float w = exp(-fabs(lumaOf(s) - lum) * k);                              \
+        sum += s * w;                                                           \
+        wsum += w;                                                              \
+    }
+
+static inline float4 bilateral8(texture2d<half, access::read> src,
+                                int2 p, float lum, int r, float k) {
+    const int2 hi = int2(int(src.get_width()) - 1, int(src.get_height()) - 1);
+    float4 sum = float4(0.0);
+    float wsum = 0.0;
+    LPP_TAP(1, 0)
+    LPP_TAP(-1, 0)
+    LPP_TAP(0, 1)
+    LPP_TAP(0, -1)
+    LPP_TAP(1, 1)
+    LPP_TAP(-1, -1)
+    LPP_TAP(1, -1)
+    LPP_TAP(-1, 1)
+    return sum / max(wsum, 0.0001);
+}
+
 kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
                       texture2d<half, access::write> dst [[texture(1)]],
                       constant float4 &beauty [[buffer(0)]],
@@ -10,70 +48,129 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
                       constant uint &faceCount [[buffer(3)]],
                       constant float2 &geom [[buffer(4)]],
                       uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= src.get_width() || gid.y >= src.get_height()) return;
+    const int W = int(src.get_width());
+    const int H = int(src.get_height());
+    if (int(gid.x) >= W || int(gid.y) >= H) return;
+
     uint2 sourceGid = gid;
-    if (color.w > 0.5) sourceGid.x = src.get_width() - 1 - gid.x;
+    if (color.w > 0.5) sourceGid.x = src.get_width() - 1 - gid.x;   // 镜像只影响取源位置
     float4 c = float4(src.read(sourceGid));
-    float2 uv = float2(sourceGid) / float2(src.get_width(), src.get_height());
-    float faceMask = 0.0;
-    // geom.x = 纹理宽/高。归一化 uv 在 9:16 画面上 x 方向被压缩，
-    // 直接用 uv 算椭圆会得到一个在屏幕上被拉长的面具，眼睛/嘴保护位置也会偏。
-    // 先把 x 乘回宽高比，所有距离计算就在"等比例空间"里进行。
+    float2 uv = float2(sourceGid) / float2(W, H);
+
+    // ── 人脸遮罩 ────────────────────────────────────────────────
+    // geom.x = 纹理宽/高。竖屏画面上直接拿 uv 算椭圆会被横向压扁，
+    // 先把 x 乘回宽高比，让距离在"等比例空间"里计算。
     float aspect = max(geom.x, 0.0001);
     float2 uvc = float2(uv.x * aspect, uv.y);
+    float faceMask = 0.0;
     for (uint i = 0; i < faceCount; ++i) {
         float4 f = faces[i];
         float2 fc = float2(f.x * aspect, f.y);
         float2 fs = max(float2(f.z * aspect, f.w), float2(0.0001));
         float2 p = (uvc - fc) / fs;
-        // Exclude hairline and face outline; feather the oval to avoid a visible boundary.
+        // 椭圆覆盖额头到下巴，发际线与脸缘羽化，避免出现明显边界
         float d = length((p - float2(0.5, 0.53)) * float2(1.0, 1.18));
         float m = (1.0 - smoothstep(0.42, 0.56, d)) * step(0.02, p.y) * step(p.y, 0.92);
-        float eyes = max(smoothstep(0.105, 0.16, length((p - float2(0.32,0.37)) * float2(1.0,1.5))),
-                         smoothstep(0.105, 0.16, length((p - float2(0.68,0.37)) * float2(1.0,1.5))));
-        float mouth = smoothstep(0.11, 0.17, length((p - float2(0.5,0.73)) * float2(1.15,1.0)));
+        // 眼睛、嘴巴不磨，否则眼神会糊、唇线会花
+        float eyes = max(smoothstep(0.105, 0.16, length((p - float2(0.32, 0.37)) * float2(1.0, 1.5))),
+                         smoothstep(0.105, 0.16, length((p - float2(0.68, 0.37)) * float2(1.0, 1.5))));
+        float mouth = smoothstep(0.11, 0.17, length((p - float2(0.5, 0.73)) * float2(1.15, 1.0)));
         faceMask = max(faceMask, m * eyes * mouth);
     }
+
+    // ── 肤色判定（与遮罩相乘，珠宝与背景不会被涂） ─────────────
     float r = c.r, g = c.g, b = c.b;
-    float skin = smoothstep(0.015, 0.075, r - b) * smoothstep(0.02, 0.12, r - g + 0.035) * step(b, r * 0.96);
-    float lum = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
-    float skinMask = faceMask * skin * (1.0 - smoothstep(0.72, 0.98, lum));
+    float skin = smoothstep(0.015, 0.075, r - b)
+               * smoothstep(0.02, 0.12, r - g + 0.035)
+               * step(b, r * 0.96);
+    float lum = lumaOf(c);
+    // 极暗（阴影/发丝）与极亮（灯斑/金饰反光）都不参与，避免磨出灰斑
+    float band = smoothstep(0.06, 0.18, lum) * (1.0 - smoothstep(0.80, 0.99, lum));
 
-    float4 sum = c; float weight = 1.0;
-    for (int k = -1; k <= 1; k += 2) {
-        float4 n1 = float4(src.read(uint2(clamp(int2(sourceGid) + int2(k, 0), int2(0), int2(src.get_width()-1, src.get_height()-1)))));
-        float4 n2 = float4(src.read(uint2(clamp(int2(sourceGid) + int2(0, k), int2(0), int2(src.get_width()-1, src.get_height()-1)))));
-        float l1 = dot(n1.rgb, float3(0.2126,0.7152,0.0722));
-        float l2 = dot(n2.rgb, float3(0.2126,0.7152,0.0722));
-        float w1 = exp(-abs(l1-lum)*18.0), w2 = exp(-abs(l2-lum)*18.0);
-        sum += n1*w1 + n2*w2; weight += w1+w2;
-    }
-    float4 soft = sum / weight;
-    c.rgb = mix(c.rgb, soft.rgb, clamp(beauty.x,0.0,1.0) * skinMask * 0.72);
-    // Highlight roll-off limits skin lift and protects specular jewelry/bright backgrounds.
-    float lift = clamp(beauty.y,0.0,1.0) * skinMask * (1.0-smoothstep(0.58,0.94,lum)) * 0.12;
-    c.rgb += (1.0-c.rgb) * lift;
-    c.r += beauty.z * skinMask * 0.018;
-    c.rgb += (c.rgb - soft.rgb) * clamp(beauty.w,0.0,1.0) * skinMask * 0.16;
+    // 有人脸 → 椭圆内满强度；没人脸 → 只按肤色做 55%，并且不做红润
+    bool hasFace = faceCount > 0 && faceMask > 0.001;
+    float mask = (hasFace ? (faceMask * skin) : (skin * 0.55)) * band;
 
-    float warmth = clamp(color.x,-1.0,1.0);
-    c.r += warmth * 0.025; c.b -= warmth * 0.025;
-    float sat = clamp(color.y,-1.0,1.0);
-    float y = dot(c.rgb,float3(0.2126,0.7152,0.0722));
-    c.rgb = mix(float3(y), c.rgb, 1.0 + sat * 0.22);
-    // Vue business presets: subtle grade, never a full-frame exposure lift.
-    if (color.z == 1.0) { c.r += 0.012; c.g += 0.004; }
-    else if (color.z == 2.0) { c.b += 0.012; c.r -= 0.004; }
-    else if (color.z == 3.0) { c.rgb = mix(float3(y),c.rgb,1.08); }
-    else if (color.z == 4.0) { c.g += 0.008; c.b += 0.004; }
-    else if (color.z == 5.0) { c.r += 0.008; c.g += 0.004; }
-    else if (color.z == 6.0) { c.rgb = mix(float3(y), c.rgb, 0.97); }
-    // 7 = clothing 服饰：旧版 Swift 侧允许传 "clothing"，kernel 却没有分支，
-    // 用户选服饰滤镜会静默落到自然色，等于没选。这里补回：轻提对比与饱和，突出面料质感。
-    else if (color.z == 7.0) {
-        c.rgb = (c.rgb - 0.5) * 1.04 + 0.5;
-        c.rgb = mix(float3(y), c.rgb, 1.04);
+    // ── 双尺度双边模糊（半径随分辨率自适应） ───────────────────
+    int r1 = max(2, int(round(min(W, H) / 360.0)));   // 1080p ≈ 3px：毛孔、细纹
+    int r2 = r1 * 3;                                  // 1080p ≈ 9px：色块、灯斑
+    float4 fine = bilateral8(src, int2(sourceGid), lum, r1, 24.0);
+    float4 coarse = bilateral8(src, int2(sourceGid), lum, r2, 12.0);
+    float4 soft = mix(fine, coarse, 0.55);
+
+    // 纹理越多（睫毛、发丝、金饰接口）越少磨，保住"看起来还在"的细节
+    float detail = clamp(fabs(lum - lumaOf(soft)) * 10.0, 0.0, 1.0);
+    float smoothAmt = clamp(beauty.x, 0.0, 1.0);
+    float smoothMix = clamp(smoothAmt * mask * 0.88 * (1.0 - 0.55 * detail), 0.0, 0.92);
+    c.rgb = mix(c.rgb, soft.rgb, smoothMix);
+
+    // ── 美白：保色相的亮度提升 ─────────────────────────────────
+    // 直接加白会把肤色冲成灰白；这里先提亮度 y，再按比例缩回 RGB（色相、饱和度不变），
+    // 最后补一点向亮度的混合，避免高饱和肤色被拉得更艳。
+    float wAmt = clamp(beauty.y, 0.0, 1.0);
+    if (wAmt > 0.0001 && mask > 0.0001) {
+        float rolloff = 1.0 - smoothstep(0.58, 0.96, lum);
+        float gain = wAmt * mask * (0.055 + 0.135 * rolloff);
+        float y2 = lum + gain * (1.0 - lum * 0.85);
+        float ratio = clamp(y2 / max(lum, 0.0008), 0.90, 1.60);
+        c.rgb = c.rgb * ratio;
+        c.rgb = mix(c.rgb, float3(y2), clamp(wAmt * mask * 0.10, 0.0, 0.20));
     }
-    else if (color.z == 8.0) { c.r += 0.006; c.g += 0.002; }
-    dst.write(half4(clamp(c,0.0,1.0)), gid);
+
+    // ── 红润：只在中亮部加，暗部加会显脏 ───────────────────────
+    float rosy = clamp(beauty.z, 0.0, 1.0);
+    if (rosy > 0.0001 && hasFace) {
+        float mid = smoothstep(0.16, 0.46, lum) * (1.0 - smoothstep(0.76, 0.96, lum));
+        float rw = rosy * mask * mid;
+        c.r += rw * 0.062;
+        c.b -= rw * 0.014;
+    }
+
+    // ── 锐化：亮度域非锐化掩模，皮肤降权、珠宝满权重 ───────────
+    float sharp = clamp(beauty.w, 0.0, 1.0);
+    if (sharp > 0.0001) {
+        float detailY = lum - lumaOf(fine);
+        float skinDamp = mix(1.0, 0.32, clamp(mask, 0.0, 1.0));
+        c.rgb += float3(detailY * sharp * skinDamp * 0.85);
+    }
+
+    // ── 暖度 / 饱和（Vue 侧业务参数，幅度保持克制） ────────────
+    float warmth = clamp(color.x, -1.0, 1.0);
+    if (fabs(warmth) > 0.0001) {
+        c.r += warmth * 0.030;
+        c.b -= warmth * 0.030;
+    }
+    float sat = clamp(color.y, -1.0, 1.0);
+    float yNow = lumaOf(c);
+    if (fabs(sat) > 0.0001) {
+        c.rgb = mix(float3(yNow), c.rgb, clamp(1.0 + sat * 0.30, 0.0, 2.0));
+    }
+
+    // ── 滤镜档位：0 自然 1 暖 2 冷 3 鲜艳 4 翡翠 5 美食 6 珠宝 7 服饰 8 人像
+    if (color.z == 1.0) {                       // 暖：统一直播间暖光
+        c.r += 0.020; c.g += 0.004; c.b -= 0.012;
+    } else if (color.z == 2.0) {                // 冷：适合银饰、白底
+        c.b += 0.020; c.r -= 0.008;
+    } else if (color.z == 3.0) {                // 鲜艳
+        c.rgb = (c.rgb - float3(0.5)) * 1.05 + float3(0.5);
+        c.rgb = mix(float3(yNow), c.rgb, 1.12);
+    } else if (color.z == 4.0) {                // 翡翠：绿更透，压一点黄
+        c.g += 0.014; c.b += 0.008; c.r -= 0.004;
+        c.rgb = mix(float3(yNow), c.rgb, 1.06);
+    } else if (color.z == 5.0) {                // 美食
+        c.r += 0.016; c.g += 0.006;
+        c.rgb = mix(float3(yNow), c.rgb, 1.08);
+    } else if (color.z == 6.0) {                // 珠宝：提对比保金属高光，饱和度略收
+        c.rgb = (c.rgb - float3(0.5)) * 1.07 + float3(0.5);
+        c.rgb = mix(float3(yNow), c.rgb, 1.03);
+        c.rgb -= float3(detail * 0.006);
+    } else if (color.z == 7.0) {                // 服饰：面料纹理与色彩
+        c.rgb = (c.rgb - float3(0.5)) * 1.05 + float3(0.5);
+        c.rgb = mix(float3(yNow), c.rgb, 1.08);
+    } else if (color.z == 8.0) {                // 人像：轻暖 + 柔和高光
+        c.r += 0.010; c.g += 0.004; c.b -= 0.004;
+        c.rgb = mix(c.rgb, float3(lumaOf(c)), 0.03);
+    }
+
+    dst.write(half4(clamp(c, 0.0, 1.0)), gid);
 }
