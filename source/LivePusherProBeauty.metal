@@ -68,28 +68,33 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
         float2 fc = float2(f.x * aspect, f.y);
         float2 fs = max(float2(f.z * aspect, f.w), float2(0.0001));
         float2 p = (uvc - fc) / fs;
-        // 椭圆覆盖额头到下巴，发际线与脸缘羽化，避免出现明显边界
-        float d = length((p - float2(0.5, 0.53)) * float2(1.0, 1.18));
-        float m = (1.0 - smoothstep(0.42, 0.56, d)) * step(0.02, p.y) * step(p.y, 0.92);
-        // 眼睛、嘴巴不磨，否则眼神会糊、唇线会花
-        float eyes = max(smoothstep(0.105, 0.16, length((p - float2(0.32, 0.37)) * float2(1.0, 1.5))),
-                         smoothstep(0.105, 0.16, length((p - float2(0.68, 0.37)) * float2(1.0, 1.5))));
-        float mouth = smoothstep(0.11, 0.17, length((p - float2(0.5, 0.73)) * float2(1.15, 1.0)));
-        faceMask = max(faceMask, m * eyes * mouth);
+        // 大羽化椭圆：从中心 0.30 才开始衰减，到 0.95 才归零。
+        // 过渡带越宽，脸缘越看不出"一块被磨过的圆盘"。
+        float d = length((p - float2(0.5, 0.50)) * float2(1.0, 1.08));
+        float m = 1.0 - smoothstep(0.30, 0.95, d);
+        // 眼睛、嘴巴只"降权"不清零：旧版把这两个区域直接乘 0，
+        // 结果嘴唇和眼周出现一圈明显的"没磨过"的环，这就是遮罩边界的来源。
+        // 这里改成很宽的软过渡 + 最低保留 45% 强度，边界不可见。
+        float eyeD = min(length((p - float2(0.32, 0.40)) * float2(1.0, 1.35)),
+                         length((p - float2(0.68, 0.40)) * float2(1.0, 1.35)));
+        float mouthD = length((p - float2(0.50, 0.74)) * float2(1.05, 1.0));
+        float protect = mix(1.0, 0.45, 1.0 - smoothstep(0.10, 0.34, min(eyeD, mouthD)));
+        faceMask = max(faceMask, m * protect);
     }
 
     // ── 肤色判定（与遮罩相乘，珠宝与背景不会被涂） ─────────────
     float r = c.r, g = c.g, b = c.b;
-    float skin = smoothstep(0.015, 0.075, r - b)
-               * smoothstep(0.02, 0.12, r - g + 0.035)
-               * step(b, r * 0.96);
+    // 判定区间放宽一倍：阈值越陡，脸颊/下颌/脖颈的边界越像贴了一张面具
+    float skin = smoothstep(0.005, 0.11, r - b)
+               * smoothstep(0.005, 0.16, r - g + 0.035)
+               * smoothstep(-0.02, 0.04, r * 0.96 - b);
     float lum = lumaOf(c);
-    // 极暗（阴影/发丝）与极亮（灯斑/金饰反光）都不参与，避免磨出灰斑
-    float band = smoothstep(0.06, 0.18, lum) * (1.0 - smoothstep(0.80, 0.99, lum));
+    // 极暗（阴影/发丝）与极亮（灯斑/金饰反光）都不参与，过渡也放软
+    float band = smoothstep(0.03, 0.22, lum) * (1.0 - smoothstep(0.72, 1.0, lum));
 
-    // 有人脸 → 椭圆内满强度；没人脸 → 只按肤色做 55%，并且不做红润
+    // 有人脸 → 椭圆内满强度；没人脸 → 只按肤色做 45%，并且不做红润
     bool hasFace = faceCount > 0 && faceMask > 0.001;
-    float mask = (hasFace ? (faceMask * skin) : (skin * 0.55)) * band;
+    float mask = (hasFace ? (faceMask * skin) : (skin * 0.45)) * band;
 
     // ── 双尺度双边模糊（半径随分辨率自适应） ───────────────────
     int r1 = max(2, int(round(min(W, H) / 360.0)));   // 1080p ≈ 3px：毛孔、细纹
@@ -101,7 +106,8 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     // 纹理越多（睫毛、发丝、金饰接口）越少磨，保住"看起来还在"的细节
     float detail = clamp(fabs(lum - lumaOf(soft)) * 10.0, 0.0, 1.0);
     float smoothAmt = clamp(beauty.x, 0.0, 1.0);
-    float smoothMix = clamp(smoothAmt * mask * 0.88 * (1.0 - 0.55 * detail), 0.0, 0.92);
+    // 上限压到 0.70：超过这个值，即使羽化再宽，脸颊和脖子之间也会被看出"换了一层皮"
+    float smoothMix = clamp(smoothAmt * mask * 0.62 * (1.0 - 0.50 * detail), 0.0, 0.70);
     c.rgb = mix(c.rgb, soft.rgb, smoothMix);
 
     // ── 美白：保色相的亮度提升 ─────────────────────────────────
