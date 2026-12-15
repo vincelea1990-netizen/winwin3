@@ -88,6 +88,10 @@ final class LPPBeautyPipeline {
     init() {
         device = MTLCreateSystemDefaultDevice()
         queue = device?.makeCommandQueue()
+        // pipeline 是 let，Swift 要求 init 的每一条路径都必须给它赋值，
+        // 否则报 return from initializer without initializing all stored properties。
+        // 所以先在局部变量里构建，最后统一赋值，失败路径自然得到 nil（走直通）。
+        var built: MTLComputePipelineState?
         // 逐步定位失败点，不再用一句 try? 把三种失败吞成同一个 nil
         if device == nil {
             kernelError = "no Metal device"
@@ -99,7 +103,7 @@ final class LPPBeautyPipeline {
                 let library = try device!.makeDefaultLibrary(bundle: bundle)
                 if let function = library.makeFunction(name: "lppBeauty") {
                     do {
-                        pipeline = try device!.makeComputePipelineState(function: function)
+                        built = try device!.makeComputePipelineState(function: function)
                         kernelReady = true
                         kernelError = ""
                     } catch {
@@ -114,6 +118,7 @@ final class LPPBeautyPipeline {
                 kernelError = "makeDefaultLibrary: \(error.localizedDescription)"
             }
         }
+        pipeline = built
         NSLog("[LivePusherPro] 美颜 kernel ready=\(kernelReady) err=\(kernelError)")
         if let d = device { CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, d, nil, &textureCache) }
     }

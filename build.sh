@@ -112,7 +112,12 @@ if ! run_xcodebuild; then
     echo "== 检测到 Swift 编译器 CopyPropagation bug，禁用该优化后重试 =="
     run_xcodebuild OTHER_SWIFT_FLAGS='-Xfrontend -enable-copy-propagation=false' || exit 1
   else
-    echo "::error::xcodebuild 失败（非已知编译器 bug），请查看上方日志"
+    # Codemagic 默认只展示日志最后 50 行，而 Swift 的 error 往往埋在几千行编译命令里。
+    # 把 error 行重新打印到末尾，打开页面就能直接看到失败原因。
+    echo "================ 编译错误摘要 ================"
+    grep -nE '(^|: )error: |BUILD FAILED|The following build commands failed' "$BUILD_LOG" | head -40 || true
+    echo "============================================"
+    echo "::error::xcodebuild 失败（非已知编译器 bug），原因见上方错误摘要"
     exit 1
   fi
 fi
