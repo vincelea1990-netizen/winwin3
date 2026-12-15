@@ -96,19 +96,27 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     bool hasFace = faceCount > 0 && faceMask > 0.001;
     float mask = (hasFace ? (faceMask * skin) : (skin * 0.45)) * band;
 
-    // ── 双尺度双边模糊（半径随分辨率自适应） ───────────────────
+    // ── 双尺度双边模糊（只在需要时才算） ───────────────────────
+    // Vue 侧已去掉磨皮滑块，默认 beauty.x=0；这时整段采样直接跳过，
+    // 1080p 每帧省掉十几次纹理读取，iPhone 11 也更省电更凉。
     int r1 = max(2, int(round(min(W, H) / 360.0)));   // 1080p ≈ 3px：毛孔、细纹
     int r2 = r1 * 3;                                  // 1080p ≈ 9px：色块、灯斑
-    float4 fine = bilateral8(src, int2(sourceGid), lum, r1, 24.0);
-    float4 coarse = bilateral8(src, int2(sourceGid), lum, r2, 12.0);
-    float4 soft = mix(fine, coarse, 0.55);
-
-    // 纹理越多（睫毛、发丝、金饰接口）越少磨，保住"看起来还在"的细节
-    float detail = clamp(fabs(lum - lumaOf(soft)) * 10.0, 0.0, 1.0);
     float smoothAmt = clamp(beauty.x, 0.0, 1.0);
-    // 上限压到 0.70：超过这个值，即使羽化再宽，脸颊和脖子之间也会被看出"换了一层皮"
-    float smoothMix = clamp(smoothAmt * mask * 0.62 * (1.0 - 0.50 * detail), 0.0, 0.70);
-    c.rgb = mix(c.rgb, soft.rgb, smoothMix);
+    float sharp = clamp(beauty.w, 0.0, 1.0);
+    float4 fine = c;
+    float4 soft = c;
+    if (smoothAmt > 0.001 || sharp > 0.001) {
+        fine = bilateral8(src, int2(sourceGid), lum, r1, 24.0);
+    }
+    if (smoothAmt > 0.001) {
+        float4 coarse = bilateral8(src, int2(sourceGid), lum, r2, 12.0);
+        soft = mix(fine, coarse, 0.55);
+        // 纹理越多（睫毛、发丝、金饰接口）越少磨，保住"看起来还在"的细节
+        float detail = clamp(fabs(lum - lumaOf(soft)) * 10.0, 0.0, 1.0);
+        // 上限 0.70：超过这个值，即使羽化再宽，脸颊和脖子之间也会被看出"换了一层皮"
+        float smoothMix = clamp(smoothAmt * mask * 0.62 * (1.0 - 0.50 * detail), 0.0, 0.70);
+        c.rgb = mix(c.rgb, soft.rgb, smoothMix);
+    }
 
     // ── 美白：保色相的亮度提升 ─────────────────────────────────
     // 直接加白会把肤色冲成灰白；这里先提亮度 y，再按比例缩回 RGB（色相、饱和度不变），
@@ -123,17 +131,16 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
         c.rgb = mix(c.rgb, float3(y2), clamp(wAmt * mask * 0.10, 0.0, 0.20));
     }
 
-    // ── 红润：只在中亮部加，暗部加会显脏 ───────────────────────
-    float rosy = clamp(beauty.z, 0.0, 1.0);
-    if (rosy > 0.0001 && hasFace) {
-        float mid = smoothstep(0.16, 0.46, lum) * (1.0 - smoothstep(0.76, 0.96, lum));
-        float rw = rosy * mask * mid;
-        c.r += rw * 0.062;
-        c.b -= rw * 0.014;
+    // ── 亮度档位：gamma 曲线提亮，保色相、不冲高光 ─────────────
+    // 用 pow 而不是加常数：整体加 0.05 会把黑位抬成灰、把金饰高光直接推爆；
+    // gamma 提亮时暗部抬得多、高光抬得少，观感是"画面透起来"而不是"蒙一层白"。
+    float bright = clamp(beauty.z, 0.0, 1.0);
+    if (bright > 0.0001) {
+        float gProtect = 1.0 - 0.30 * smoothstep(0.62, 0.97, lum);   // 越亮越少提
+        c.rgb = pow(c.rgb, float3(1.0 - 0.26 * bright * gProtect));
     }
 
     // ── 锐化：亮度域非锐化掩模，皮肤降权、珠宝满权重 ───────────
-    float sharp = clamp(beauty.w, 0.0, 1.0);
     if (sharp > 0.0001) {
         float detailY = lum - lumaOf(fine);
         float skinDamp = mix(1.0, 0.32, clamp(mask, 0.0, 1.0));
@@ -153,29 +160,51 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     }
 
     // ── 滤镜档位：0 自然 1 暖 2 冷 3 鲜艳 4 翡翠 5 美食 6 珠宝 7 服饰 8 人像
-    if (color.z == 1.0) {                       // 暖：统一直播间暖光
-        c.r += 0.020; c.g += 0.004; c.b -= 0.012;
-    } else if (color.z == 2.0) {                // 冷：适合银饰、白底
-        c.b += 0.020; c.r -= 0.008;
-    } else if (color.z == 3.0) {                // 鲜艳
-        c.rgb = (c.rgb - float3(0.5)) * 1.05 + float3(0.5);
-        c.rgb = mix(float3(yNow), c.rgb, 1.12);
-    } else if (color.z == 4.0) {                // 翡翠：绿更透，压一点黄
-        c.g += 0.014; c.b += 0.008; c.r -= 0.004;
-        c.rgb = mix(float3(yNow), c.rgb, 1.06);
-    } else if (color.z == 5.0) {                // 美食
-        c.r += 0.016; c.g += 0.006;
-        c.rgb = mix(float3(yNow), c.rgb, 1.08);
-    } else if (color.z == 6.0) {                // 珠宝：提对比保金属高光，饱和度略收
-        c.rgb = (c.rgb - float3(0.5)) * 1.07 + float3(0.5);
-        c.rgb = mix(float3(yNow), c.rgb, 1.03);
-        c.rgb -= float3(detail * 0.006);
-    } else if (color.z == 7.0) {                // 服饰：面料纹理与色彩
-        c.rgb = (c.rgb - float3(0.5)) * 1.05 + float3(0.5);
-        c.rgb = mix(float3(yNow), c.rgb, 1.08);
-    } else if (color.z == 8.0) {                // 人像：轻暖 + 柔和高光
-        c.r += 0.010; c.g += 0.004; c.b -= 0.004;
-        c.rgb = mix(c.rgb, float3(lumaOf(c)), 0.03);
+    // 设计原则：不靠"整体加一点 RGB"（那点量在 8bit 下只有 1~2 阶，肉眼几乎看不出），
+    // 而是分色调偏移 + 选择性饱和 + 局部对比，每个档位至少 10 阶以上的可辨差异。
+    float y0 = lumaOf(c);
+    if (color.z == 1.0) {                       // 暖：直播间暖光，肤色更讨喜
+        c.r += 0.034 * (1.0 - y0 * 0.55);
+        c.g += 0.010 * (1.0 - y0 * 0.55);
+        c.b -= 0.020;
+        c.rgb = (c.rgb - float3(0.5)) * 1.03 + float3(0.5);
+    } else if (color.z == 2.0) {                // 冷：银饰、白底更干净
+        c.b += 0.030 * (1.0 - y0 * 0.5);
+        c.r -= 0.014;
+        c.g += 0.004;
+        c.rgb = (c.rgb - float3(0.5)) * 1.04 + float3(0.5);
+    } else if (color.z == 3.0) {                // 鲜艳：卖点色差要"跳"
+        c.rgb = (c.rgb - float3(0.46)) * 1.10 + float3(0.46);
+        c.rgb = mix(float3(lumaOf(c)), c.rgb, 1.18);
+    } else if (color.z == 4.0) {                // 翡翠：绿透、压黄
+        c.g += 0.024 * (1.0 - y0 * 0.5);
+        c.b += 0.012 * (1.0 - y0 * 0.5);
+        c.r -= 0.012;
+        c.rgb = mix(float3(lumaOf(c)), c.rgb, 1.10);
+        c.rgb = pow(clamp(c.rgb, 0.0, 1.0), float3(0.97));   // 中间调微提，显"通透"
+    } else if (color.z == 5.0) {                // 美食：暖黄 + 油亮
+        c.r += 0.026 * (1.0 - y0 * 0.5);
+        c.g += 0.012 * (1.0 - y0 * 0.5);
+        c.rgb = (c.rgb - float3(0.48)) * 1.06 + float3(0.48);
+        c.rgb = mix(float3(lumaOf(c)), c.rgb, 1.14);
+    } else if (color.z == 6.0) {                // 珠宝：硬朗对比，金属锐、石头亮
+        c.rgb = (c.rgb - float3(0.48)) * 1.11 + float3(0.48);
+        c.rgb = mix(float3(lumaOf(c)), c.rgb, 1.06);
+        c.b += 0.006;                           // 一点点冷，钻更白
+    } else if (color.z == 7.0) {                // 服饰：面料纹理与颜色都要正
+        c.rgb = (c.rgb - float3(0.48)) * 1.06 + float3(0.48);
+        c.rgb = mix(float3(lumaOf(c)), c.rgb, 1.12);
+    } else if (color.z == 8.0) {                // 人像：轻暖、柔高光、肤色匀
+        c.r += 0.014 * (1.0 - y0 * 0.5);
+        c.b -= 0.006;
+        c.rgb = mix(c.rgb, float3(lumaOf(c)), 0.05);
+        c.rgb = pow(clamp(c.rgb, 0.0, 1.0), float3(0.975));
+    }
+
+    // ── 高光肩部：任何档位都不让金饰反光死白 ─────────────────
+    float yTop = lumaOf(c);
+    if (yTop > 0.80) {
+        c.rgb /= (1.0 + 0.55 * (yTop - 0.80));
     }
 
     dst.write(half4(clamp(c, 0.0, 1.0)), gid);

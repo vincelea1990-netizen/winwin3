@@ -31,6 +31,7 @@ public class LPPBeautyParams: NSObject {
     public var smooth: Float = 0
     public var whiten: Float = 0
     public var rosy: Float = 0
+    public var brightness: Float = 0
     public var sharpen: Float = 0
     public var warmth: Float = 0
     public var saturation: Float = 0
@@ -39,7 +40,7 @@ public class LPPBeautyParams: NSObject {
 
     public func dictionary() -> [String: Any] {
         ["beautyEnabled": enabled, "smooth": Double(smooth), "whiten": Double(whiten),
-         "rosy": Double(rosy), "sharpen": Double(sharpen), "warmth": Double(warmth),
+         "rosy": Double(rosy), "brightness": Double(brightness), "sharpen": Double(sharpen), "warmth": Double(warmth),
          "saturation": Double(saturation), "filter": filter, "mirrorOutput": mirrorOutput]
     }
 }
@@ -77,6 +78,7 @@ final class LPPBeautyPipeline {
         if let v = cfg["smooth"] as? NSNumber { params.smooth = min(max(v.floatValue, 0), 1) }
         if let v = cfg["whiten"] as? NSNumber { params.whiten = min(max(v.floatValue, 0), 1) }
         if let v = cfg["rosy"] as? NSNumber { params.rosy = min(max(v.floatValue, 0), 1) }
+        if let v = cfg["brightness"] as? NSNumber { params.brightness = min(max(v.floatValue, 0), 1) }
         if let v = cfg["sharpen"] as? NSNumber { params.sharpen = min(max(v.floatValue, 0), 1) }
         if let v = cfg["warmth"] as? NSNumber { params.warmth = min(max(v.floatValue, -1), 1) }
         if let v = cfg["saturation"] as? NSNumber { params.saturation = min(max(v.floatValue, -1), 1) }
@@ -168,13 +170,14 @@ final class LPPBeautyPipeline {
         faceLock.lock(); let faces = faceRects; faceLock.unlock()
         for i in 0..<min(faces.count, 4) { faceData[i] = faces[i] }
         paramsLock.lock()
-        let enabled = params.enabled, smooth = params.smooth, whiten = params.whiten, rosy = params.rosy
+        let enabled = params.enabled, smooth = params.smooth, whiten = params.whiten, brightness = params.brightness
         let sharpen = params.sharpen, warmth = params.warmth, saturation = params.saturation, filter = params.filter, mirrorOutput = params.mirrorOutput
         paramsLock.unlock()
         // enabled=false 必须是"完全原图"：旧版只清零四个美颜值，
         // warmth/saturation/filter 仍在改颜色，用户关了美颜画面还是偏色。
         // 现在 enabled 为 false 时所有调色项一并归零，且跳过 Vision（省一份算力）。
-        var controls = SIMD4<Float>(enabled ? smooth : 0, enabled ? whiten : 0, enabled ? rosy : 0, enabled ? sharpen : 0)
+        // beauty.z 现在承载"亮度"：红润已从 UI 下线，这个槽位让给亮度档位。
+        var controls = SIMD4<Float>(enabled ? smooth : 0, enabled ? whiten : 0, enabled ? brightness : 0, enabled ? sharpen : 0)
         var color = SIMD4<Float>(enabled ? warmth : 0, enabled ? saturation : 0, 0, mirrorOutput ? 1 : 0)
         if enabled {
             switch filter {
@@ -464,4 +467,5 @@ final class LPPCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         onFrame?(pixelBuffer, pts)
     }
 }
+
 
