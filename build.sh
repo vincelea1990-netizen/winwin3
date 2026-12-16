@@ -73,7 +73,9 @@ else
     https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip
   rm -rf /tmp/xg && mkdir -p /tmp/xg
   unzip -q -o /tmp/xcodegen.zip -d /tmp/xg
-  BIN="$(find /tmp/xg -name xcodegen -type f -perm +111 | head -1)"
+  # 同样避开 pipefail + head 的 SIGPIPE 陷阱
+  find /tmp/xg -name xcodegen -type f -perm +111 > /tmp/xg_bin.txt 2>/dev/null || true
+  BIN="$(head -1 /tmp/xg_bin.txt 2>/dev/null || true)"
   [ -n "$BIN" ] || { echo "::error::xcodegen 二进制解压失败"; exit 1; }
   export PATH="$(dirname "$BIN"):$PATH"
   "$BIN" --version
@@ -150,11 +152,21 @@ if [ -d "$EMBED_FW" ]; then
   WEBRTC_FW="pkg/ios/WebRTC.framework"
   echo "WebRTC 原本内嵌在主 framework 里，已取出改为平铺"
 else
+  # 不能写 `[ -d "$cand" ] && WEBRTC_FW="$cand"`：
+  # 脚本开了 set -e，而 $OUT/WebRTC.framework 在 SPM binaryTarget 场景下大概率不存在，
+  # 这条 && 列表会返回 1，set -e 直接终止脚本 —— 表现为"编译成功但没有产物、也没有报错"。
   for cand in "$OUT/WebRTC.framework"; do
-    [ -d "$cand" ] && WEBRTC_FW="$cand"
+    if [ -d "$cand" ]; then
+      WEBRTC_FW="$cand"
+    fi
   done
   if [ -z "$WEBRTC_FW" ]; then
-    WEBRTC_XC="$(find build -type d -name 'WebRTC.xcframework' 2>/dev/null | head -1)"
+    # 同理不能直接 `find ... | head -1`：pipefail 下 head 提前退出会给 find 发 SIGPIPE(141)，
+    # 管道按失败算，set -e 又会静默终止。先落盘再取第一行。
+    find build -type d -name 'WebRTC.xcframework' > build/webrtc_xc.txt 2>/dev/null || true
+    echo "定位到的 WebRTC.xcframework:"
+    cat build/webrtc_xc.txt 2>/dev/null || true
+    WEBRTC_XC="$(head -1 build/webrtc_xc.txt 2>/dev/null || true)"
     if [ -n "$WEBRTC_XC" ] && [ -d "$WEBRTC_XC/ios-arm64/WebRTC.framework" ]; then
       cp -R "$WEBRTC_XC/ios-arm64/WebRTC.framework" pkg/ios/
       WEBRTC_FW="pkg/ios/WebRTC.framework"

@@ -20,8 +20,10 @@ packages:
     # 官方 libwebrtc 的社区二进制分发（Google 自 M80 起不再发布移动端二进制）。
     # 只用到 H.264：WebRTC 推流默认编码，与腾讯云快直播要求一致。
     # 该库要求 iOS 15+，这也是本工程 deploymentTarget 从 13.0 提到 15.0 的原因。
+    # 用 exactVersion 而不是 fromVersion：fromVersion 是 upToNextMajor(159.x)，
+    # stasel 一旦补发 159.1.x，checksum 会变、二进制也跟着变，构建结果不可复现。
     url: https://github.com/stasel/WebRTC.git
-    fromVersion: "159.0.0"
+    exactVersion: "159.0.0"
 
 targets:
   LivePusherPro:
