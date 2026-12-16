@@ -37,18 +37,33 @@ final class LPPWHIPPublisher: NSObject {
     private var whipLocation: String?
     private var targetBitrate = 3000
     private var started = false
-    private var iceTimer: Timer?
     private var pushFrames = 0
 
+    /// 代次号，每次 start / stop 自增。
+    /// 异步链路（等 ICE、POST offer、setRemoteDescription 回调）进回调先比一次代次，
+    /// 对不上就直接丢弃 —— 否则「停止推流」之后那批在途任务还会继续跑，
+    /// 最后在 pc 已经置空的情况下冒一条「WHIP 失败：本地 SDP 为空」，用户会以为是真故障。
+    private var generation = 0
+    /// 最近一次 ICE 进入 connected / completed 的时间。
+    /// ICE 掉到 disconnected 时 WebRTC 会把 started 保留（它可能自己重连回来），
+    /// 但真断网时会一直停在 disconnected 再也不回 connected，界面就永远显示「直播中」。
+    /// 用这个时间窗兜底，超时即视为已断。
+    private var lastConnectedAt: Date?
+
     var pushedFrames: Int { pushFrames }
-    var isConnected: Bool { started }
+
+    var isConnected: Bool {
+        guard started, let t = lastConnectedAt else { return false }
+        return Date().timeIntervalSince(t) < 12
+    }
 
     // MARK: - 启动
 
     func start(url: String,
                width: Int, height: Int, fps: Int, bitrateKbps: Int,
                completion: @escaping ([String: Any]) -> Void) {
-        stop()
+        stop()                       // 内部已把 generation +1，在途的旧链路全部作废
+        let gen = generation
         rawURL = url
         targetBitrate = bitrateKbps
         RTCInitializeSSL()
@@ -100,12 +115,22 @@ final class LPPWHIPPublisher: NSObject {
         }
         pc = conn
 
-        _ = conn.add(vTrack, streamIds: ["lpp"])
-        _ = conn.add(aTrack, streamIds: ["lpp"])
+        // add 返回 nil 说明轨没挂上，SDP 里就不会有这个 m-line，
+        // 服务端收到的是一条只有声音（或什么都没有）的流 —— 必须当场拦住
+        guard conn.add(vTrack, streamIds: ["lpp"]) != nil else {
+            fail("视频轨加入 PeerConnection 失败")
+            DispatchQueue.main.async { completion(["code": -3, "msg": "视频轨加入失败"]) }
+            return
+        }
+        guard conn.add(aTrack, streamIds: ["lpp"]) != nil else {
+            fail("音频轨加入 PeerConnection 失败")
+            DispatchQueue.main.async { completion(["code": -3, "msg": "音频轨加入失败"]) }
+            return
+        }
 
         // 5. 生成 offer
         conn.offer(for: constraints) { [weak self] sdp, error in
-            guard let self = self else { return }
+            guard let self = self, self.generation == gen else { return }
             if let error = error {
                 self.fail("createOffer 失败：\(error.localizedDescription)")
                 DispatchQueue.main.async {
@@ -121,6 +146,7 @@ final class LPPWHIPPublisher: NSObject {
                 return
             }
             conn.setLocalDescription(sdp) { err in
+                guard self.generation == gen else { return }
                 if let err = err {
                     self.fail("setLocalDescription 失败：\(err.localizedDescription)")
                     DispatchQueue.main.async {
@@ -129,8 +155,8 @@ final class LPPWHIPPublisher: NSObject {
                     return
                 }
                 // 自己的 candidate 必须进 SDP，服务端才知道往哪回包
-                self.waitIceGathering(conn) {
-                    self.postOffer()
+                self.waitIceGathering(conn, gen: gen) {
+                    self.postOffer(gen: gen)
                 }
                 // 这里先回成功，真正的「连上」由 iceConnectionState 回调给出
                 DispatchQueue.main.async {
@@ -141,16 +167,25 @@ final class LPPWHIPPublisher: NSObject {
     }
 
     func stop() {
-        iceTimer?.invalidate()
-        iceTimer = nil
+        // 先作废代次：等 ICE 的轮询、POST offer 的响应、setRemoteDescription 的回调
+        // 一旦发现代次对不上就自己退出，不会再往一个已经置空的 pc 上操作
+        generation += 1
         started = false
+        lastConnectedAt = nil
         pushFrames = 0
 
-        if let loc = whipLocation, let u = URL(string: loc) {
-            var req = URLRequest(url: u)
-            req.httpMethod = "DELETE"
-            req.timeoutInterval = 5
-            URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+        if let loc = whipLocation, !loc.isEmpty {
+            // WHIP 规范里 Location 允许是相对 URI（腾讯云给的就是 /webrtc/v2/whip/xxx）。
+            // 直接 URL(string: loc) 解析相对路径会得到 nil，DELETE 就发不出去，
+            // 服务端会一直挂着这条流，等超时才释放，同名流再次开播可能被判冲突。
+            // 必须基于端点补成绝对地址。
+            let base = URL(string: kWHIPEndpoint)
+            if let u = URL(string: loc, relativeTo: base)?.absoluteURL {
+                var req = URLRequest(url: u)
+                req.httpMethod = "DELETE"
+                req.timeoutInterval = 5
+                URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+            }
         }
         whipLocation = nil
 
@@ -170,35 +205,54 @@ final class LPPWHIPPublisher: NSObject {
         audioTrack?.isEnabled = !muted
     }
 
-    func pushVideo(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
-        guard started, let source = videoSource, let cap = capturer else { return }
+    /// 返回 true 表示这一帧真的交给了编码器。
+    /// 调用方要用返回值决定帧计数，不能在外面无条件 +1 ——
+    /// ICE 还没连上时这里会提前返回，外面若照样累加，诊断里就会显示「帧已进编码器」，
+    /// 实际一帧都没编，排障时会被这个假数字带偏。
+    @discardableResult
+    func pushVideo(_ pixelBuffer: CVPixelBuffer, pts: CMTime) -> Bool {
+        guard started, let source = videoSource, let cap = capturer else { return false }
         let buffer = RTCCVPixelBuffer(pixelBuffer: pixelBuffer)
         let ns = Int64(max(0, pts.seconds) * 1_000_000_000)
         let frame = RTCVideoFrame(buffer: buffer, rotation: ._0, timeStampNs: ns)
         source.capturer(cap, didCaptureVideoFrame: frame)
         pushFrames += 1
+        return true
+    }
+
+    /// 档位变化时同步编码参数：分辨率/帧率走 adaptOutputFormat，码率改 encoding 上限。
+    /// 不接这个的话，自动升降档只会改到 UI 上的档位显示，实际编码参数一直是开播那一套。
+    func updateEncoding(width: Int, height: Int, fps: Int, bitrateKbps: Int) {
+        targetBitrate = bitrateKbps
+        videoSource?.adaptOutputFormat(toWidth: Int32(width), height: Int32(height), fps: Int32(fps))
+        if started { applyMaxBitrate() }
     }
 
     // MARK: - WHIP 信令
 
-    private func waitIceGathering(_ conn: RTCPeerConnection, done: @escaping () -> Void) {
+    private func waitIceGathering(_ conn: RTCPeerConnection, gen: Int, done: @escaping () -> Void) {
         // 不能用 Timer.scheduledTimer：setLocalDescription 的 completion 不保证在主线程，
-        // 落在 WebRTC 的 signaling thread 时那边没有 RunLoop，定时器永远不触发，
+        // 落在 WebRTC 的 signaling thread 那边没有 RunLoop，定时器永远不触发，
         // offer 就永远发不出去。改成 main 队列轮询，不依赖 RunLoop。
+        //
+        // 这里也解释了为什么不能用实例属性存 Timer 来「取消」：轮询体是递归闭包，
+        // invalidate 一个 Timer 根本拦不住它。改用代次号，stop() 一递增，poll 自己就退出了。
         let deadline = Date().addingTimeInterval(2.0)
-        iceTimer?.invalidate()
-        iceTimer = nil
-        func poll() {
+        var poll: (() -> Void)?
+        poll = { [weak self] in
+            guard let self = self else { return }
+            guard self.generation == gen else { return }
             if conn.iceGatheringState == .complete || Date() > deadline {
                 done()
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll?() }
             }
         }
-        DispatchQueue.main.async { poll() }
+        DispatchQueue.main.async { poll?() }
     }
 
-    private func postOffer() {
+    private func postOffer(gen: Int) {
+        guard generation == gen else { return }
         guard let sdp = pc?.localDescription?.sdp, let u = URL(string: kWHIPEndpoint) else {
             fail("本地 SDP 为空")
             return
@@ -215,7 +269,7 @@ final class LPPWHIPPublisher: NSObject {
         onState?("whip", 0, "WHIP 协商中")
 
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
-            guard let self = self else { return }
+            guard let self = self, self.generation == gen else { return }
             if let err = err {
                 self.fail("WHIP 请求失败：\(err.localizedDescription)")
                 return
@@ -235,7 +289,8 @@ final class LPPWHIPPublisher: NSObject {
             }
             self.whipLocation = http.value(forHTTPHeaderField: "Location")
             let answer = RTCSessionDescription(type: .answer, sdp: body)
-            self.pc?.setRemoteDescription(answer) { e in
+            self.pc?.setRemoteDescription(answer) { [weak self] e in
+                guard let self = self, self.generation == gen else { return }
                 if let e = e {
                     self.fail("answer 应用失败：\(e.localizedDescription)")
                 } else {
@@ -297,23 +352,34 @@ extension LPPWHIPPublisher: RTCPeerConnectionDelegate {
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            // 只认当前这条连接的回调。
+            // stop() 里 pc.close() 是异步的，旧连接的 .closed / .failed 会晚到主队列；
+            // 如果这时已经 start() 了新连接，旧回调会把新连接的 started 打回 false，
+            // 表现就是「关播再开播，界面立刻显示已断开」。
+            guard self.pc === peerConnection else { return }
             switch newState {
             case .checking:
                 self.onState?("whip", 0, "ICE checking")
             case .connected, .completed:
+                // 每次（含断开后 ICE 自己重连回来）都刷新时间戳，isConnected 的 12 秒时间窗靠它续命
+                self.lastConnectedAt = Date()
                 if !self.started {
                     self.started = true
                     self.applyMaxBitrate()
                     self.onState?("pushing", 0, "WebRTC 推流中")
                 }
             case .disconnected:
-                // -8 弱网：ICE 还可能在内部重连回来，不算失败
+                // -8 弱网：ICE 还可能在内部重连回来，不算失败。
+                // 这里不动 started，交给 isConnected 的时间窗判定，
+                // 避免一次抖动就把推流状态打掉、界面闪一下「已断开」。
                 self.onState?("warning", -8, "WebRTC 弱网")
             case .failed:
                 self.started = false
+                self.lastConnectedAt = nil
                 self.onState?("warning", -7, "WebRTC ICE 失败")
             case .closed:
                 self.started = false
+                self.lastConnectedAt = nil
             default:
                 break
             }

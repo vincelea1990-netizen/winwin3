@@ -331,6 +331,17 @@ public class LPPEngine: NSObject {
                 self.reconnectAttempts = 0
                 self.pushURL = url
                 if let p = LPPWHIPPublisher.parse(url) { self.publishedName = p.stream }
+                // 切协议时必须把 RTMP 那套彻底拆掉。
+                // HaishinKit 的 AVCaptureSession 音频输入如果还开着，会和 libwebrtc 自己的
+                // AudioDeviceModule 抢麦克风（iOS 同一时刻只允许一个会话在用），
+                // 表现就是 webrtc 推上去没声音，或者两边都采不到。不能依赖调用方先 stopPush。
+                if self.stream != nil || self.connection != nil {
+                    self.stream?.delegate = nil
+                    self.stream?.close()
+                    self.connection?.close()
+                    self.stream = nil
+                    self.connection = nil
+                }
                 self.whip?.stop()
                 let w = LPPWHIPPublisher()
                 w.onState = { [weak self] kind, code, msg in
@@ -533,7 +544,15 @@ public class LPPEngine: NSObject {
             self.fps = profile.fps; self.bitrateKbps = profile.bitrate
             self.activeQuality = tier; self.desiredQuality = tier
             if let value = options["auto"] as? NSNumber { self.autoQuality = value.boolValue }
-            self.applyVideoSettings(); self.startQualityTimer()
+            // webrtc 的编码参数不走 videoSettings（那是 HaishinKit 的），
+            // 必须单独推给 libwebrtc，否则切清晰度只改 UI 上的数字，编码还是开播那一套
+            if self.currentProtocol == .webrtc {
+                self.whip?.updateEncoding(width: profile.width, height: profile.height,
+                                          fps: profile.fps, bitrateKbps: profile.bitrate)
+            } else {
+                self.applyVideoSettings()
+            }
+            self.startQualityTimer()
             self.cameraConfigQueue.async { [weak self] in
                 guard let self = self else { return }
                 if let device = self.currentDevice {
@@ -555,7 +574,14 @@ public class LPPEngine: NSObject {
         fps = spec.fps
         bitrateKbps = spec.bitrate
         activeQuality = quality
-        applyVideoSettings()
+        if currentProtocol == .webrtc {
+            // WebRTC 的编码参数不在 applyVideoSettings 里（那套设的是 HaishinKit 的 videoSettings），
+            // 必须显式推给 videoSource / encoding，否则升降档只改了 UI 上的档位数字，
+            // 实际分辨率码率还是开播那一次的值，主播看到的档位和观众看到的画质对不上。
+            whip?.updateEncoding(width: spec.width, height: spec.height, fps: spec.fps, bitrateKbps: spec.bitrate)
+        } else {
+            applyVideoSettings()
+        }
         if let device = currentDevice {
             cameraConfigQueue.async { [weak self, weak device] in
                 guard let self = self, let device = device else { return }
@@ -622,8 +648,11 @@ public class LPPEngine: NSObject {
         // 在开播 8 秒后必然误判断流。这里只看 WHIP 自己的连接状态，
         // 断线由 libwebrtc 内部 ICE 重连处理，不套用 RTMP 那套重连流程。
         if currentProtocol == .webrtc {
+            // 用 -8 而不是 -7：-7 在本工程里已经被定义成「不可恢复、要清 isPushing」，
+            // 而这里只是这一轮健康检查没看到连接，ICE 完全可能下一轮自己回来。
+            // isConnected 内部有 12 秒时间窗，短暂抖动不会走到这条。
             if let w = whip, !w.isConnected {
-                postState("warning", -7, "WebRTC 未连接")
+                postState("warning", -8, "WebRTC 未连接")
             }
             return
         }
@@ -803,7 +832,13 @@ public class LPPEngine: NSObject {
             if let h = cfg["height"] as? Int { self.videoHeight = h }
             if let f = cfg["fps"] as? Int { self.fps = f }
             if let b = cfg["bitrate"] as? Int { self.bitrateKbps = b }
-            self.applyVideoSettings()
+            // 同上：webrtc 下改分辨率/码率必须显式同步给 libwebrtc
+            if self.currentProtocol == .webrtc {
+                self.whip?.updateEncoding(width: self.videoWidth, height: self.videoHeight,
+                                          fps: self.fps, bitrateKbps: self.bitrateKbps)
+            } else {
+                self.applyVideoSettings()
+            }
             if let device = self.currentDevice {
                 do { try device.lockForConfiguration(); self.applyBestFormat(device); device.unlockForConfiguration() }
                 catch { NSLog("[LivePusherPro] 画质格式调整失败: %@", error.localizedDescription) }
@@ -1306,9 +1341,10 @@ public class LPPEngine: NSObject {
                     self.sampleFail += 1
                 }
             case .webrtc:
-                // 与 RTMP 共用同一份美颜输出，只换编码器：libwebrtc 内部走 H.264
-                if let w = self.whip {
-                    w.pushVideo(result.buffer, pts: pts)
+                // 与 RTMP 共用同一份美颜输出，只换编码器：libwebrtc 内部走 H.264。
+                // 帧计数只认 pushVideo 的返回值：ICES 没连上时它直接返回 false，
+                // 这里若无条件 +1，诊断里的 push 数字会虚高，白白浪费一轮排障。
+                if let w = self.whip, w.pushVideo(result.buffer, pts: pts) {
                     self.appendFrames += 1
                 }
             }
