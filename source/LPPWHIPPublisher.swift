@@ -215,7 +215,11 @@ final class LPPWHIPPublisher: NSObject {
         let buffer = RTCCVPixelBuffer(pixelBuffer: pixelBuffer)
         let ns = Int64(max(0, pts.seconds) * 1_000_000_000)
         let frame = RTCVideoFrame(buffer: buffer, rotation: ._0, timeStampNs: ns)
-        source.capturer(cap, didCaptureVideoFrame: frame)
+        // 送进视频源。这里必须用 Swift 的导入名 didCapture，不是头文件里的
+        // ObjC 选择子 didCaptureVideoFrame：Clang 导入器会把与参数类型重名的
+        // 尾部 token（VideoFrame ← RTCVideoFrame）吃掉，写成 didCaptureVideoFrame:
+        // 编译器会直接报 incorrect argument label。
+        source.capturer(cap, didCapture: frame)
         pushFrames += 1
         return true
     }
