@@ -5,6 +5,7 @@
 //  采集与推流内核。
 //  - 采集：我们自持 AVCaptureDevice 引用，自己控制对焦 / 曝光 / 变焦 / 补光 / 镜头切换
 //  - 编码推流：HaishinKit（H.264 硬编 + RTMP 发送），关 B 帧、GOP 2s，保证快直播可播且不触发视频转码
+//  - 双协议：startPush 按地址前缀路由（rtmp:// → HaishinKit，webrtc:// → WHIP，第二期接入）
 //
 
 import Foundation
@@ -12,6 +13,18 @@ import AVFoundation
 import UIKit
 import VideoToolbox
 import HaishinKit
+
+/// 推流协议。RTMP 走 HaishinKit（H.264 硬编 + RTMP 发送），
+/// WebRTC 走 WHIP（标准协议，第二期接入）。
+public enum LPPPushProtocol: String {
+    case rtmp
+    case webrtc
+
+    /// 只认前缀，不做业务判断。http(s) 一律按 RTMP 处理（腾讯云 OBS 服务器地址就是 https）。
+    static func detect(from url: String) -> LPPPushProtocol {
+        url.lowercased().hasPrefix("webrtc://") ? .webrtc : .rtmp
+    }
+}
 
 /// Native encoder tiers used by both named presets and adaptive bitrate logic.
 public enum LPPQuality: String {
@@ -111,6 +124,9 @@ public class LPPEngine: NSObject {
     private var currentPosition: AVCaptureDevice.Position = .back
     private var pushURL: String = ""
     private var publishedName: String = ""
+    /// 当前推流协议。RTMP 走 HaishinKit，WebRTC 走 WHIP（第二期接入）
+    /// Swift-only 枚举，@objcMembers 会尝试桥接 → 必须 @nonobjc（同 desiredQuality 那个坑）
+    @nonobjc private var currentProtocol: LPPPushProtocol = .rtmp
 
     private var videoWidth: Int = 1080
     private var videoHeight: Int = 1920
@@ -285,6 +301,34 @@ public class LPPEngine: NSObject {
                 completion(["code": -1, "msg": "推流地址为空"])
                 return
             }
+
+            // 协议路由：显式传 protocol 优先，否则按地址前缀推断
+            let requested = (options["protocol"] as? String)?.lowercased() ?? "auto"
+            let byURL = LPPPushProtocol.detect(from: url)
+            let proto: LPPPushProtocol
+            switch requested {
+            case "rtmp":   proto = .rtmp
+            case "webrtc": proto = .webrtc
+            default:       proto = byURL
+            }
+            // 显式协议和地址前缀打架，说明调用方拼错了，直接挡回去，别等连不上再猜
+            if proto != byURL {
+                let hint = proto == .rtmp
+                    ? "协议选了 RTMP，但地址不是 rtmp:// 开头"
+                    : "协议选了 WebRTC，但地址不是 webrtc:// 开头"
+                completion(["code": -1, "msg": hint])
+                return
+            }
+            self.currentProtocol = proto
+
+            // WebRTC 链路第二期接入。这里先把口子封死，
+            // 让调用方拿到明确原因，而不是卡在「连不上」这种模糊状态里
+            if proto == .webrtc {
+                self.postState("warning", -2, "WebRTC 推流尚未启用")
+                completion(["code": -2, "msg": "WebRTC 推流尚未启用，请改用 RTMP 地址"])
+                return
+            }
+
             guard let parsed = LPPEngine.parseRTMP(url) else {
                 completion(["code": -1, "msg": "推流地址格式不对，需要 rtmp://"])
                 return
@@ -727,7 +771,8 @@ public class LPPEngine: NSObject {
             "camera": currentPosition == .front ? "front" : "back",
             "framePreset": currentFramePreset,
             "previewMirror": previewMirror,
-            "streamMirror": streamMirror
+            "streamMirror": streamMirror,
+            "protocol": currentProtocol.rawValue
         ]
         if let device = currentDevice { d["zoom"] = Double(device.videoZoomFactor / baseZoom(for: device)) }
         d["beauty"] = pipeline.settings()
@@ -802,6 +847,8 @@ public class LPPEngine: NSObject {
 
     private func reconnect() {
         guard isPushing, !pushURL.isEmpty else { return }
+        // WebRTC 有自己的 ICE 重连，不走这条 RTMP 重建路径
+        guard currentProtocol == .rtmp else { return }
         guard let parsed = LPPEngine.parseRTMP(pushURL) else { return }
         // 不复用 close 过的 RTMPConnection / RTMPStream，直接重建一套
         stream?.delegate = nil
@@ -1194,13 +1241,21 @@ public class LPPEngine: NSObject {
                 self.postState("frames", 0, info)
             }
 
-            guard self.isPushing, let stream = self.stream else { return }
-            // 1.9.x 的 append 只收 CMSampleBuffer，这里把美颜后的 CVPixelBuffer 包一层
-            if let sample = self.makeSampleBuffer(result.buffer, pts: pts) {
-                stream.append(sample)
-                self.appendFrames += 1
-            } else {
-                self.sampleFail += 1
+            guard self.isPushing else { return }
+            // 两路推流共用同一份美颜输出，只切换「最后一公里」
+            switch self.currentProtocol {
+            case .rtmp:
+                // 1.9.x 的 append 只收 CMSampleBuffer，这里把美颜后的 CVPixelBuffer 包一层
+                guard let stream = self.stream else { return }
+                if let sample = self.makeSampleBuffer(result.buffer, pts: pts) {
+                    stream.append(sample)
+                    self.appendFrames += 1
+                } else {
+                    self.sampleFail += 1
+                }
+            case .webrtc:
+                // 第二期：whip.append(video: result.buffer, pts: pts)
+                break
             }
         }
     }
