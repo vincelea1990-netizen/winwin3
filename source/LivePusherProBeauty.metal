@@ -68,18 +68,19 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
         float2 fc = float2(f.x * aspect, f.y);
         float2 fs = max(float2(f.z * aspect, f.w), float2(0.0001));
         float2 p = (uvc - fc) / fs;
-        // 大羽化椭圆：从中心 0.30 才开始衰减，到 0.95 才归零。
-        // 过渡带越宽，脸缘越看不出"一块被磨过的圆盘"。
-        float d = length((p - float2(0.5, 0.50)) * float2(1.0, 1.08));
-        float m = 1.0 - smoothstep(0.30, 0.95, d);
-        // 眼睛、嘴巴只"降权"不清零：旧版把这两个区域直接乘 0，
-        // 结果嘴唇和眼周出现一圈明显的"没磨过"的环，这就是遮罩边界的来源。
-        // 这里改成很宽的软过渡 + 最低保留 45% 强度，边界不可见。
-        float eyeD = min(length((p - float2(0.32, 0.40)) * float2(1.0, 1.35)),
-                         length((p - float2(0.68, 0.40)) * float2(1.0, 1.35)));
-        float mouthD = length((p - float2(0.50, 0.74)) * float2(1.05, 1.0));
-        float protect = mix(1.0, 0.45, 1.0 - smoothstep(0.10, 0.34, min(eyeD, mouthD)));
-        faceMask = max(faceMask, m * protect);
+        // 关键修复：旧版把 (p-0.5) 直接当距离用，p 在框内是 0~1，
+        // 所以 d 最大只有 0.54，而 smoothstep 的归零上界写的是 0.95 ——
+        // 等于遮罩在脸框边缘还剩 0.78 的强度，一直往外延伸到 0.45 个脸宽才归零。
+        // 那一片正好落在背景和头发上，和框内的脸形成一条完整的椭圆轮廓，
+        // 就是线上反馈的"框很明显"。
+        // 现在乘 2 把 (p-0.5) 归一化到 [-1,1]，让 d=1 精确等于椭圆边界：
+        // 遮罩刚性归零在脸框上，框外一个像素都不碰。过渡带占半径 45%，边缘看不出。
+        float2 q = (p - float2(0.5, 0.50)) * 2.0;
+        float d = length(q * float2(1.0, 1.08));
+        float m = 1.0 - smoothstep(0.55, 1.0, d);
+        // 眼嘴降权整段删掉。磨皮下线后它唯一的后果是：
+        // 眼睛和嘴唇周围留一圈"没被提亮"的暗斑，远看像一个环。
+        faceMask = max(faceMask, m);
     }
 
     // ── 肤色判定（与遮罩相乘，珠宝与背景不会被涂） ─────────────
@@ -89,12 +90,22 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
                * smoothstep(0.005, 0.16, r - g + 0.035)
                * smoothstep(-0.02, 0.04, r * 0.96 - b);
     float lum = lumaOf(c);
-    // 极暗（阴影/发丝）与极亮（灯斑/金饰反光）都不参与，过渡也放软
-    float band = smoothstep(0.03, 0.22, lum) * (1.0 - smoothstep(0.72, 1.0, lum));
+    // 高光压制放宽：直播间打光强，额头和鼻梁的 lum 经常超过 0.72，
+    // 旧阈值会把脸上最亮的几块直接踢出遮罩，留下"中间不亮、四周亮"的花脸，
+    // 那也是一圈边界感。现在只在接近纯白时才收，过渡也拉长。
+    float band = smoothstep(0.0, 0.10, lum) * (1.0 - smoothstep(0.92, 1.0, lum));
 
-    // 有人脸 → 椭圆内满强度；没人脸 → 只按肤色做 45%，并且不做红润
+    // 有人脸 → 只用椭圆遮罩，不再乘 RGB 肤色判定。
+    // skin 的阈值在脸颊阴影、脖颈、暖光背景上会突然失效，
+    // 和椭圆叠在一起就在脸缘切出碎边。椭圆已经卡在脸框上，框外本来就不处理，
+    // 不需要第二次肤色筛选。没人脸时才退回肤色彩帽（半强度）。
     bool hasFace = faceCount > 0 && faceMask > 0.001;
-    float mask = (hasFace ? (faceMask * skin) : (skin * 0.45)) * band;
+    // 椭圆内再用皮肤度做软权重：真皮肤 100%，头发/背景/框缘降到 65%。
+    // 注意是连续混合而非阈值切分，所以不会产生新的边界；
+    // 它的作用是压住"脸框外扩带进来的头发和背景"，不是用来勾轮廓。
+    float skinSoft = mix(0.65, 1.0, clamp(skin, 0.0, 1.0));
+    float mask = hasFace ? (faceMask * skinSoft) : (skin * 0.45);
+    mask *= band;
 
     // ── 双尺度双边模糊（只在需要时才算） ───────────────────────
     // Vue 侧已去掉磨皮滑块，默认 beauty.x=0；这时整段采样直接跳过，
