@@ -7,11 +7,15 @@ options:
 
 packages:
   HaishinKit:
-    url: https://github.com/shogo4405/HaishinKit.swift
-    # 代码用的是 1.9.x 的 IOStreamDelegate / VideoCodecSettings API。
-    # 1.9.9 是 1.9 系列最后一个正式 tag，API 与 1.9.0 完全兼容且包含系列内全部修复。
-    # 不要升 2.x：2.0.0 起 Package.swift 的 target 目录换成 HKStream/Mixer/Network/View，属于破坏性重构。
-    exactVersion: "1.9.9"
+    # 自建精简分支：官方 1.9.9 + 一个音频处理钩子 IOStream.audioSampleBufferProcessor。
+    # 官方 1.9.9 的音频链路是封闭的（IOAudioMixerConvertible / append 均 internal），
+    # 外部拿得到采集帧但喂不回去，RNNoise 降噪必须靠这个钩子。
+    # 仓库：https://github.com/vincelea1990-netizen/HaishinKit-lpp
+    # 与官方 1.9.9 的接口完全一致，只是多了一个属性；SRT target 已裁掉。
+    # 版本号用 1.9.10 而不是 1.9.9-lpp1：SwiftPM 对预发布版本号解析不稳，
+    # 1.9.10 是标准 semver，永远能解析。同一个 commit 上还挂着 1.9.9-lpp1 标签做语义标记。
+    url: https://github.com/vincelea1990-netizen/HaishinKit-lpp
+    exactVersion: "1.9.10"
 
 targets:
   LivePusherPro:
@@ -25,6 +29,17 @@ targets:
       - source/LivePusherProBeauty.metal
       - source/LivePusherProModule.h
       - source/LivePusherProModule.m
+      - source/LPPNoiseSuppressor.h
+      - source/LPPNoiseSuppressor.m
+      # RNNoise 只把 .c 列进来：头文件靠 quote include 走同目录查找，
+      # 一旦整目录加入，arch.h / _kiss_fft_guts.h 这类互相依赖的内部头
+      # 会被塞进 Headers build phase 的导出列表，umbrella header 直接编译失败。
+      - source/rnnoise/denoise.c
+      - source/rnnoise/rnn.c
+      - source/rnnoise/rnn_data.c
+      - source/rnnoise/kiss_fft.c
+      - source/rnnoise/pitch.c
+      - source/rnnoise/celt_lpc.c
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cc.livehub.livepusherpro
@@ -38,6 +53,10 @@ targets:
         BUILD_LIBRARY_FOR_DISTRIBUTION: NO
         HEADER_SEARCH_PATHS:
           - $(SRCROOT)/ci-include
+          - $(SRCROOT)/source/rnnoise
+        # Swift 调 ObjC（LPPNoiseSuppressor）必须走 bridging header，
+        # 同 target 混编不能靠 module map
+        SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/source/LivePusherPro-Bridging-Header.h
         OTHER_LDFLAGS:
           - "-undefined"
           - "dynamic_lookup"

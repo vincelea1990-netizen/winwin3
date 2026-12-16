@@ -582,8 +582,31 @@ public class LPPEngine: NSObject {
         cameraConfigQueue.async { [weak self] in
             guard let self = self, let device = self.currentDevice else { DispatchQueue.main.async { completion(["code": -1, "msg": "设备未就绪"]) }; return }
             let range = self.zoomRange(for: device); let clamped = min(max(factor, range.min), range.max)
-            do { try device.lockForConfiguration(); defer { device.unlockForConfiguration() }; device.videoZoomFactor = clamped
-                DispatchQueue.main.async { completion(["code": 0, "zoom": Double(clamped)]) }
+            // factor 是相对主摄的倍率，落到设备上要乘回基准（虚拟多摄约 2.0）
+            let base = self.baseZoom(for: device)
+            let raw = min(max(base * clamped, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+            let current = device.videoZoomFactor
+            // 捏合时每秒会来几十次 setZoom，每次都 lockForConfiguration 会顶住采集管线，
+            // 画面就追不上手指。这里先排掉两种情况，剩下的才真的去锁设备：
+            // 一、目标值和当前值几乎一样
+            if abs(raw - current) < 0.004 {
+                DispatchQueue.main.async { completion(["code": 0, "zoom": Double(current / base)]) }
+                return
+            }
+            // 二、在镜头切换点附近的小幅抖动。虚拟多摄跨过切换点要切物理镜头，
+            //    手指停在 1x 上微微动就会来回切，主观感受就是画面一顿一顿。
+            //    低于 8% 基准的跨段变化直接吃掉。
+            let crossBoundary = (current < base) != (raw < base)
+            if crossBoundary && abs(raw - current) < base * 0.08 {
+                DispatchQueue.main.async { completion(["code": 0, "zoom": Double(current / base)]) }
+                return
+            }
+            do { try device.lockForConfiguration(); defer { device.unlockForConfiguration() }
+                device.videoZoomFactor = raw
+                // 回读设备实际落地的值再回报：写进去的 raw 还可能被当前 format 再钳一次，
+                // 直接回报请求值会让前端显示一个画面到不了的数。
+                let actual = device.videoZoomFactor
+                DispatchQueue.main.async { completion(["code": 0, "zoom": Double(actual / base)]) }
             } catch { DispatchQueue.main.async { completion(["code": -1, "msg": "变焦失败：\(error.localizedDescription)"]) } }
         }
     }
@@ -592,7 +615,8 @@ public class LPPEngine: NSObject {
         cameraConfigQueue.async { [weak self] in
             guard let self = self, let device = self.currentDevice else { DispatchQueue.main.async { completion(["code": -1]) }; return }
             let r = self.zoomRange(for: device)
-            DispatchQueue.main.async { completion(["code": 0, "min": Double(r.min), "max": Double(r.max), "optical": Double(r.optical), "factor": Double(device.videoZoomFactor)]) }
+            let base = self.baseZoom(for: device)
+            DispatchQueue.main.async { completion(["code": 0, "min": Double(r.min), "max": Double(r.max), "optical": Double(r.optical), "factor": Double(device.videoZoomFactor / base)]) }
         }
     }
 
@@ -705,7 +729,7 @@ public class LPPEngine: NSObject {
             "previewMirror": previewMirror,
             "streamMirror": streamMirror
         ]
-        if let device = currentDevice { d["zoom"] = Double(device.videoZoomFactor) }
+        if let device = currentDevice { d["zoom"] = Double(device.videoZoomFactor / baseZoom(for: device)) }
         d["beauty"] = pipeline.settings()
         // 美颜自检：kernelReady=false 说明 metallib 没进包，美颜根本没在跑
         d["beautyDiag"] = pipeline.diagnostics()
@@ -742,6 +766,14 @@ public class LPPEngine: NSObject {
         // 新建的流必须重新挂音频输入、重新套编码参数。
         // 覆盖两种场景：startPush 早于 startPreview；stopPush / 自动重连后重建。
         try? configureAudioSession()
+        // RNNoise 实时降噪。钩子必须在 attachAudio 之前设：
+        // 处理器是在挂麦克风、创建采集回调那一刻被读走的，晚一步就绑不上。
+        // .videoChat 的系统 ANS 压得住空调风扇，压不住旁边手机的射频脉冲，
+        // 这一层是专门补那个缺口的。
+        s.audioSampleBufferProcessor = { sampleBuffer in
+            _ = LPPNoiseSuppressor.shared().process(sampleBuffer: sampleBuffer)
+            return sampleBuffer
+        }
         s.attachAudio(AVCaptureDevice.default(for: .audio))
         applyVideoSettings()
     }
@@ -823,6 +855,10 @@ public class LPPEngine: NSObject {
         currentDevice = device
         try device.lockForConfiguration()
         applyBestFormat(device)
+        // 开播默认落到主摄（1x）。虚拟多摄的 videoZoomFactor=1.0 是超广角，
+        // 不在这儿推上来，画面就会一直偏广、边缘拉伸。
+        let base = baseZoom(for: device)
+        device.videoZoomFactor = min(max(base, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
         device.unlockForConfiguration()
         // 绑定到自建采集器（不用 HaishinKit 的 attachCamera，否则插不进美颜）
         try capture.attach(device: device)
@@ -1249,13 +1285,31 @@ public class LPPEngine: NSObject {
             ?? discovery.devices.first { $0.deviceType == .builtInWideAngleCamera }
     }
 
+    /// 主摄基准倍率。
+    /// 虚拟多摄（DualWide / Triple）的 videoZoomFactor = 1.0 实际落在超广角上
+    /// （iPhone 11 Pro 约 13mm，等效 0.5x），而前端把这个值显示成"1x"，
+    /// 结果开播默认画面比标准视角宽一大截，人脸和货的边缘都有明显拉伸。
+    /// Apple 用 virtualDeviceSwitchOverVideoZoomFactors 标出镜头切换点，
+    /// 第一个点就是主摄（约 26mm）。单摄没有这个概念，基准就是 1.0。
+    /// 之后所有对外暴露的倍率都相对这个基准换算，前端看到的 1x 才是真的主摄。
+    private func baseZoom(for device: AVCaptureDevice) -> CGFloat {
+        guard device.deviceType == .builtInDualWideCamera || device.deviceType == .builtInTripleCamera else { return 1.0 }
+        let points = device.virtualDeviceSwitchOverVideoZoomFactors.compactMap { ($0 as? NSNumber)?.doubleValue }.sorted()
+        guard let first = points.first, first > 1.01 else { return 1.0 }
+        return CGFloat(first)
+    }
+
+    /// 返回对外语义的倍率区间：1.0 = 主摄，0.5 = 超广角，上限 5x。
     private func zoomRange(for device: AVCaptureDevice) -> (min: CGFloat, max: CGFloat, optical: CGFloat) {
-        let minZ = max(device.minAvailableVideoZoomFactor, 1.0)
-        let optical = device.virtualDeviceSwitchOverVideoZoomFactors
-            .compactMap { $0 as? NSNumber }
-            .first?.doubleValue ?? 1.0
-        let cap = max(device.activeFormat.videoZoomFactorUpscaleThreshold, 1.0)
-        return (minZ, min(cap, 3.0), CGFloat(optical))
+        let base = baseZoom(for: device)
+        let minF = max(device.minAvailableVideoZoomFactor / base, 0.5)
+        // 上限 5x，但不能超过设备自己允许的最大 zoom：个别机型在选定格式下
+        // maxAvailableVideoZoomFactor 只有 3~4，这里报 5 出去，前端会以为拉得动，
+        // 实际写到设备上被静默截断。
+        // device 的 videoZoomFactorUpscaleThreshold 只作参考：超过它以后是纯数码裁切，
+        // 1080p 输出会明显发软，但"隔桌看货"仍然有用，这个取舍交给主播。
+        let maxByDevice = device.maxAvailableVideoZoomFactor / base
+        return (minF, max(1.0, min(5.0, maxByDevice)), 1.0)
     }
 
     /// rtmp://host/app/stream?txSecret=..&txTime=.. → connect: rtmp://host/app, streamName: stream?txSecret=..&txTime=..
@@ -1279,9 +1333,32 @@ public class LPPEngine: NSObject {
 
     private func configureAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .default,
+        // 原来用的是 mode: .default —— 这个模式 iOS 不做任何音频处理，
+        // 麦克风原始信号（底噪、桌面震动、旁边手机的射频脉冲）原样进编码器，
+        // 画面上就是"全是电流音"。
+        // .videoChat 会打开系统级的三件套：声学回声消除 AEC、环境降噪 ANS、自动增益 AGC，
+        // 采样率也走 48k 全带宽，是直播场景的标准配置。
+        // 代价是输出音量比媒体模式低一档，推流不外放，基本无感。
+        try session.setCategory(.playAndRecord, mode: .videoChat,
                                 options: [.defaultToSpeaker, .allowBluetooth])
+        // 底部麦克风离手最近，手持摩擦、桌面震动全从那儿进来；
+        // 屏幕一侧的前置麦朝向主播，拾音干净得多。选不到就保持系统默认，不阻断开播。
+        if let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            if let ds = mic.dataSources?.first(where: { $0.dataSourceID == .builtInMicFront }) {
+                try? mic.setPreferredDataSource(ds)
+            }
+            try? session.setPreferredInput(mic)
+        }
         try session.setActive(true)
+        // iOS 15+ 的"语音突显"（Voice Isolation）：FaceTime 同款的机器学习降噪，
+        // 专门压稳态噪声（风扇、空调、电流底噪）和侧向人声，比 .videoChat 自带的 ANS 强一档。
+        // 这是不换推流架构就能拿到的最强系统级收音，抖音在 iPhone 上也是走这条。
+        if #available(iOS 15.0, *) {
+            if let audioDevice = AVCaptureDevice.default(for: .audio),
+               audioDevice.isPreferredMicrophoneModeSupported(.voiceIsolation) {
+                try? audioDevice.setPreferredMicrophoneMode(.voiceIsolation)
+            }
+        }
     }
 
     /// startPreview 的 completion 统一在主线程、且只回调一次（成功等首帧 / 失败立即）
