@@ -19,6 +19,20 @@ import AVFoundation
 /// 腾讯云 WHIP 端点（官方文档「OBS WebRTC 推流」给的默认地址）
 private let kWHIPEndpoint = "https://webrtcpush.tlivewebrtcpush.com/webrtc/v2/whip"
 
+/// 腾讯云 WHIP 只接受 H.264（VP8/VP9 必须在推流地址里显式加 &tx_vp8=true / &tx_vp9=true）。
+/// RTCDefaultVideoEncoderFactory 默认把 VP8/VP9 排在前面，协商一旦落到 VP8，
+/// 云端能收到这条流（控制台「在线流」里看得见、码率也有数），但转封装不出 FLV/快直播画面，
+/// 表现就是「有在线流、预览黑屏」。这里把编码表裁到只剩 H.264，SDP 里就不存在别的视频编码可选。
+final class LPPH264OnlyEncoderFactory: NSObject, RTCVideoEncoderFactory {
+    private let inner = RTCDefaultVideoEncoderFactory()
+    func supportedCodecs() -> [RTCVideoCodecInfo] {
+        inner.supportedCodecs().filter { $0.name.uppercased() == "H264" }
+    }
+    func createEncoder(_ info: RTCVideoCodecInfo) -> RTCVideoEncoder? {
+        inner.createEncoder(info)
+    }
+}
+
 final class LPPWHIPPublisher: NSObject {
 
     /// 状态回调，签名与 Engine.postState 同构
@@ -74,11 +88,13 @@ final class LPPWHIPPublisher: NSObject {
         }
         NSLog("[LivePusherPro] WHIP 目标 %@/%@/%@", parsed.host, parsed.app, parsed.stream)
 
-        // 1. 工厂：H.264 编解码，与腾讯云快直播要求一致
-        let encoder = RTCDefaultVideoEncoderFactory()
+        // 1. 工厂：只留 H.264，与腾讯云 WHIP 的默认要求一致
+        let encoder = LPPH264OnlyEncoderFactory()
         let decoder = RTCDefaultVideoDecoderFactory()
         let f = RTCPeerConnectionFactory(encoderFactory: encoder, decoderFactory: decoder)
         factory = f
+        NSLog("[LivePusherPro] WHIP 可用视频编码：%@",
+              encoder.supportedCodecs().map { $0.name }.joined(separator: ","))
 
         // 2. 视频源：美颜后的帧从这里进
         let vs = f.videoSource()
@@ -255,12 +271,21 @@ final class LPPWHIPPublisher: NSObject {
         DispatchQueue.main.async { poll?() }
     }
 
+    /// 把 SDP 里的编码协商结果打出来。
+    /// 「有在线流但播不出画面」九成要看这一行：落到 VP8/VP9 云端不认，落到 H.264 才该有画面。
+    private func logCodecs(_ tag: String, _ sdp: String) {
+        let picked = sdp.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("m=video") || $0.hasPrefix("m=audio") || $0.contains("a=rtpmap:") || $0.contains("a=fmtp:") }
+        NSLog("[LivePusherPro] WHIP %@ SDP：%@", tag, picked.joined(separator: " | "))
+    }
+
     private func postOffer(gen: Int) {
         guard generation == gen else { return }
         guard let sdp = pc?.localDescription?.sdp, let u = URL(string: kWHIPEndpoint) else {
             fail("本地 SDP 为空")
             return
         }
+        logCodecs("offer", sdp)
 
         var req = URLRequest(url: u)
         req.httpMethod = "POST"
@@ -292,6 +317,7 @@ final class LPPWHIPPublisher: NSObject {
                 return
             }
             self.whipLocation = http.value(forHTTPHeaderField: "Location")
+            self.logCodecs("answer", body)
             let answer = RTCSessionDescription(type: .answer, sdp: body)
             self.pc?.setRemoteDescription(answer) { [weak self] e in
                 guard let self = self, self.generation == gen else { return }
