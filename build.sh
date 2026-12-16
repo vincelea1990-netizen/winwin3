@@ -39,16 +39,49 @@ fi
 xcodebuild -showsdks | grep -i iphoneos || {
   echo "::error::找不到 iOS SDK"; exit 1; }
 
-# Xcode 26 起 Metal 工具链拆成独立组件、默认不安装。
+# Xcode 26 起 Metal 工具链拆成独立组件。
 # 本项目含 source/LivePusherProBeauty.metal，缺工具链会直接报：
 #   error: cannot execute tool 'metal' due to missing Metal Toolchain
-# 注意：不能用 `xcrun -f metal` 探测 —— usr/bin/metal 这个 shim 始终存在，
-# 探测会误判成"已就绪"而跳过下载，编译时照样失败。必须直接执行下载命令，
-# 组件已安装时它会立即返回，不会重复下载。
+#
+# 这里曾经无条件先跑 `xcodebuild -downloadComponent MetalToolchain`，结果在 Codemagic 上
+# 它第一步就去 fetch Apple 的 MobileAsset catalog（mesu.apple.com），网络不通直接失败退出 ——
+# 哪怕镜像里工具链其实早就装好了，也被这一行挡住，报的还是「下载失败」，非常误导。
+#
+# 正确顺序：先真编一个最小 .metal 探测，通了就完全跳过下载。
+# 不能用 `xcrun -f metal` 探测：usr/bin/metal 这个 shim 始终存在，会把「缺工具链」误判成可用。
+probe_metal() {
+  local d="/tmp/lpp_metal_probe"
+  rm -rf "$d"; mkdir -p "$d"
+  cat > "$d/probe.metal" <<'METALEOF'
+#include <metal_stdlib>
+using namespace metal;
+kernel void lpp_probe(texture2d<float, access::read> src [[texture(0)]],
+                      texture2d<float, access::write> dst [[texture(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    dst.write(src.read(gid), gid);
+}
+METALEOF
+  xcrun -sdk iphoneos metal -c "$d/probe.metal" -o "$d/probe.air" >/dev/null 2>&1
+}
+
 if [ "$MAJOR" -ge 26 ]; then
-  echo "== 确保 Metal 工具链已安装（Xcode $XCODE_VER 独立组件）=="
-  xcodebuild -downloadComponent MetalToolchain || {
-    echo "::error::Metal 工具链下载失败，请检查网络后重试"; exit 1; }
+  if probe_metal; then
+    echo "== Metal 工具链已就绪（编译探测通过，跳过下载）=="
+  else
+    echo "== Metal 工具链缺失，尝试下载（Xcode $XCODE_VER 独立组件）=="
+    xcodebuild -downloadComponent MetalToolchain || true
+    if probe_metal; then
+      echo "== Metal 工具链下载后可用 =="
+    else
+      echo "::error::Metal 工具链不可用：镜像未预装，且 downloadComponent 拉不到 Apple 的 MobileAsset catalog"
+      echo "处理办法（任选其一，改完重跑）："
+      echo "  1) codemagic.yaml 里把 xcode: 26.5 换成自带 Metal 的版本，例如 16.4"
+      echo "  2) 或把 instance_type 换成 mac_mini_m4（镜像不同，通常已预装）"
+      exit 1
+    fi
+  fi
+else
+  echo "== Xcode $XCODE_VER 低于 26，Metal 工具链内置，无需处理 =="
 fi
 
 # ---------- 1. 检查输入文件 ----------
