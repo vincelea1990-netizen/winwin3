@@ -1489,22 +1489,27 @@ public class LPPEngine: NSObject {
                                 options: [.defaultToSpeaker, .allowBluetooth])
         // 底部麦克风离手最近，手持摩擦、桌面震动全从那儿进来；
         // 屏幕一侧的前置麦朝向主播，拾音干净得多。选不到就保持系统默认，不阻断开播。
+        //
+        // 注意这层的类型：麦克风的数据源是 AVAudioSessionDataSourceDescription，
+        // 只能用 dataSourceName 字符串（"Front" / "Bottom" …）去认，没有 .builtInMicFront
+        // 这种枚举 —— 那个枚举属于 AVCaptureDevice 的视频侧，麦克风端根本不存在。
+        // 单麦机型 dataSources 直接返回 nil，所以整段都是尽力而为，失败也不影响开播。
         if let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
-            if let ds = mic.dataSources?.first(where: { $0.dataSourceID == .builtInMicFront }) {
+            if let ds = mic.dataSources?.first(where: {
+                $0.dataSourceName.localizedCaseInsensitiveContains("front")
+            }) {
                 try? mic.setPreferredDataSource(ds)
             }
             try? session.setPreferredInput(mic)
         }
         try session.setActive(true)
-        // iOS 15+ 的"语音突显"（Voice Isolation）：FaceTime 同款的机器学习降噪，
-        // 专门压稳态噪声（风扇、空调、电流底噪）和侧向人声，比 .videoChat 自带的 ANS 强一档。
-        // 这是不换推流架构就能拿到的最强系统级收音，抖音在 iPhone 上也是走这条。
-        if #available(iOS 15.0, *) {
-            if let audioDevice = AVCaptureDevice.default(for: .audio),
-               audioDevice.isPreferredMicrophoneModeSupported(.voiceIsolation) {
-                try? audioDevice.setPreferredMicrophoneMode(.voiceIsolation)
-            }
-        }
+        // 关于"语音突显"（Voice Isolation）：iOS 上 App 无法程序化开启。
+        // 那是用户在控制中心 / 通话界面手动切的三档麦克风模式（标准 / 语音隔离 / 宽谱），
+        // AVCaptureDevice 的 preferredMicrophoneMode 那一整套只在 macOS 上开放，
+        // iOS SDK 里没有 isPreferredMicrophoneModeSupported / setPreferredMicrophoneMode
+        // 这两个符号 —— 加上去就是编译错误（这一版就是在这儿挂的）。
+        // 所以 iOS 侧能稳定拿到的系统级降噪，就是上面 .videoChat 打开的那套 AEC + ANS + AGC；
+        // 再往上一层的算法补偿由插件自己出：RTMP 走 RNNoise，WebRTC 走 libwebrtc 的 AEC3/NS/AGC2。
     }
 
     /// startPreview 的 completion 统一在主线程、且只回调一次（成功等首帧 / 失败立即）
