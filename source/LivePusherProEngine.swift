@@ -903,7 +903,10 @@ public class LPPEngine: NSObject {
         // .videoChat 的系统 ANS 压得住空调风扇，压不住旁边手机的射频脉冲，
         // 这一层是专门补那个缺口的。
         s.audioSampleBufferProcessor = { sampleBuffer in
-            _ = LPPNoiseSuppressor.shared().process(sampleBuffer: sampleBuffer)
+            // ObjC 侧签名是 - (BOOL)processSampleBuffer:(CMSampleBufferRef)，
+            // Swift 导入后是 processSampleBuffer(_:)；返回值表示这一帧是否真的被处理过
+            // （非 48k/float32 的机型会原样放过并返回 NO），这里不需要它，直接丢弃。
+            _ = LPPNoiseSuppressor.shared().processSampleBuffer(sampleBuffer)
             return sampleBuffer
         }
         s.attachAudio(AVCaptureDevice.default(for: .audio))
