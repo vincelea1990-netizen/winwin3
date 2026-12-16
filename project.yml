@@ -2,7 +2,7 @@ name: LivePusherPro
 options:
   bundleIdPrefix: cc.livehub
   deploymentTarget:
-    iOS: "13.0"
+    iOS: "15.0"
   createIntermediateGroups: true
 
 packages:
@@ -16,6 +16,12 @@ packages:
     # 1.9.10 是标准 semver，永远能解析。同一个 commit 上还挂着 1.9.9-lpp1 标签做语义标记。
     url: https://github.com/vincelea1990-netizen/HaishinKit-lpp
     exactVersion: "1.9.10"
+  WebRTC:
+    # 官方 libwebrtc 的社区二进制分发（Google 自 M80 起不再发布移动端二进制）。
+    # 只用到 H.264：WebRTC 推流默认编码，与腾讯云快直播要求一致。
+    # 该库要求 iOS 15+，这也是本工程 deploymentTarget 从 13.0 提到 15.0 的原因。
+    url: https://github.com/stasel/WebRTC.git
+    fromVersion: "159.0.0"
 
 targets:
   LivePusherPro:
@@ -31,6 +37,7 @@ targets:
       - source/LivePusherProModule.m
       - source/LPPNoiseSuppressor.h
       - source/LPPNoiseSuppressor.m
+      - source/LPPWHIPPublisher.swift
       # RNNoise 只把 .c 列进来：头文件靠 quote include 走同目录查找，
       # 一旦整目录加入，arch.h / _kiss_fft_guts.h 这类互相依赖的内部头
       # 会被塞进 Headers build phase 的导出列表，umbrella header 直接编译失败。
@@ -48,13 +55,13 @@ targets:
         # XcodeGen 不会为 framework 自动生成 Info.plist；显式开这个，保证产物是完整 bundle
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.0"
-        IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         ENABLE_BITCODE: NO
         BUILD_LIBRARY_FOR_DISTRIBUTION: NO
         HEADER_SEARCH_PATHS:
           - $(SRCROOT)/ci-include
           - $(SRCROOT)/source/rnnoise
-        # Swift 调 ObjC（LPPNoiseSuppressor）必须走 bridging header，
+        # Swift 调 ObjC（LPPNoiseSuppressor / WebRTC）必须走 bridging header，
         # 同 target 混编不能靠 module map
         SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/source/LivePusherPro-Bridging-Header.h
         OTHER_LDFLAGS:
@@ -63,3 +70,5 @@ targets:
     dependencies:
       - package: HaishinKit
         product: HaishinKit
+      - package: WebRTC
+        product: WebRTC

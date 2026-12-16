@@ -135,6 +135,9 @@ public class LPPEngine: NSObject {
     private var currentFramePreset = "s1080p24"
     private var previewMirror = false
     private var streamMirror = false
+    /// WebRTC 推流器。协议选 webrtc 时才有值；RTMP 分支永远为 nil。
+    /// @nonobjc：类上挂了 @objcMembers，Swift 类类型桥接不到 ObjC，必须显式排除
+    @nonobjc private var whip: LPPWHIPPublisher?
 
     private var focusLocked = false
     private var exposureTimer: Timer?
@@ -321,11 +324,32 @@ public class LPPEngine: NSObject {
             }
             self.currentProtocol = proto
 
-            // WebRTC 链路第二期接入。这里先把口子封死，
-            // 让调用方拿到明确原因，而不是卡在「连不上」这种模糊状态里
+            // WebRTC：走 WHIP。画面复用同一条采集 + Metal 美颜输出，
+            // 音频交给 libwebrtc 自己采集处理，所以这里不走 buildStreamIfNeeded。
             if proto == .webrtc {
-                self.postState("warning", -2, "WebRTC 推流尚未启用")
-                completion(["code": -2, "msg": "WebRTC 推流尚未启用，请改用 RTMP 地址"])
+                self.cancelReconnect()
+                self.reconnectAttempts = 0
+                self.pushURL = url
+                if let p = LPPWHIPPublisher.parse(url) { self.publishedName = p.stream }
+                self.whip?.stop()
+                let w = LPPWHIPPublisher()
+                w.onState = { [weak self] kind, code, msg in
+                    self?.postState(kind, code, msg)
+                }
+                self.whip = w
+                self.isPushing = true
+                self.pushStartedAt = Date()
+                // 与 RTMP 共用健康检测与升档定时器
+                self.startQualityTimer()
+                self.postState("connecting", 0, "")
+                let spec = self.activeQuality.spec
+                w.start(url: url,
+                        width: spec.width,
+                        height: spec.height,
+                        fps: spec.fps,
+                        bitrateKbps: spec.bitrate) { result in
+                    completion(result)
+                }
                 return
             }
 
@@ -367,6 +391,8 @@ public class LPPEngine: NSObject {
             self.cancelReconnect()
             self.reconnectAttempts = 0
             self.isPushing = false     // 先落标记，避免主动关播被当成弱网降档
+            self.whip?.stop()
+            self.whip = nil
             self.stream?.close()
             self.connection?.close()
             // close 过的连接不再复用，下次开播 / 自动重连时重建一套
@@ -397,6 +423,8 @@ public class LPPEngine: NSObject {
                 }
             }
             self.capture.stop()
+            self.whip?.stop()
+            self.whip = nil
             self.stream?.close()
             self.connection?.close()
             self.stream = nil
@@ -579,6 +607,17 @@ public class LPPEngine: NSObject {
         guard isPushing, reconnectTimer == nil else { return }
         // 握手期间 connected=false 属正常，给 8 秒宽限
         guard Date().timeIntervalSince(pushStartedAt) > 8 else { return }
+
+        // WebRTC 分支没有 RTMPConnection / RTMPStream，直接沿用下面的判断会
+        // 在开播 8 秒后必然误判断流。这里只看 WHIP 自己的连接状态，
+        // 断线由 libwebrtc 内部 ICE 重连处理，不套用 RTMP 那套重连流程。
+        if currentProtocol == .webrtc {
+            if let w = whip, !w.isConnected {
+                postState("warning", -7, "WebRTC 未连接")
+            }
+            return
+        }
+
         let connected = connection?.connected ?? false
         var publishing = false
         if let state = stream?.readyState {
@@ -737,6 +776,9 @@ public class LPPEngine: NSObject {
     }
 
     public func setMuted(_ muted: Bool) {
+        // WebRTC 分支：只关本地音频 track，采集/编码不中断，取消静音瞬时恢复
+        whip?.setMuted(muted)
+        // RTMP 分支沿用原来的 detach / attach（stream 为 nil 时是空操作）
         if muted {
             stream?.attachAudio(nil)
         } else {
@@ -1254,8 +1296,11 @@ public class LPPEngine: NSObject {
                     self.sampleFail += 1
                 }
             case .webrtc:
-                // 第二期：whip.append(video: result.buffer, pts: pts)
-                break
+                // 与 RTMP 共用同一份美颜输出，只换编码器：libwebrtc 内部走 H.264
+                if let w = self.whip {
+                    w.pushVideo(result.buffer, pts: pts)
+                    self.appendFrames += 1
+                }
             }
         }
     }

@@ -55,10 +55,12 @@ fi
 for f in project.yml package.json ci-include/DCUniModule.h \
          source/LivePusherProEngine.swift source/LivePusherProBeauty.swift \
          source/LivePusherProBeauty.metal \
-         source/LivePusherProModule.h source/LivePusherProModule.m; do
+         source/LivePusherProModule.h source/LivePusherProModule.m \
+         source/LPPWHIPPublisher.swift source/LivePusherPro-Bridging-Header.h \
+         source/LPPNoiseSuppressor.h source/LPPNoiseSuppressor.m; do
   [ -f "$f" ] || { echo "::error::缺少文件 $f"; exit 1; }
 done
-echo "输入文件齐全（8 个）"
+echo "输入文件齐全（12 个）"
 
 # ---------- 2. 安装 XcodeGen ----------
 if command -v xcodegen >/dev/null 2>&1; then
@@ -133,6 +135,24 @@ if [ -d "$OUT/HaishinKit.framework" ]; then
   echo "HaishinKit 为动态库，已一并打包"
 else
   echo "HaishinKit 为静态库，已链入主 framework"
+fi
+
+# WebRTC 是 SPM 的 binaryTarget（stasel/WebRTC），下载产物落在 DerivedData 的
+# SourcePackages/artifacts 下。它是动态库，必须和主 framework 一起放进 nativeplugins，
+# 否则运行时 dyld 找不到 @rpath/WebRTC.framework，App 直接启动崩溃。
+WEBRTC_XC="$(find build -type d -name 'WebRTC.xcframework' 2>/dev/null | head -1)"
+if [ -n "$WEBRTC_XC" ]; then
+  if [ -d "$WEBRTC_XC/ios-arm64/WebRTC.framework" ]; then
+    cp -R "$WEBRTC_XC/ios-arm64/WebRTC.framework" pkg/ios/
+    echo "WebRTC 已打包：$(du -sh pkg/ios/WebRTC.framework | cut -f1)（动态库，随 framework 一起交付）"
+  else
+    echo "::error::WebRTC.xcframework 里没有 ios-arm64 slice，路径：$WEBRTC_XC"
+    ls -la "$WEBRTC_XC" || true
+    exit 1
+  fi
+else
+  echo "::error::没找到 WebRTC.xcframework，检查 project.yml 的 packages.WebRTC 是否解析成功"
+  exit 1
 fi
 
 BIN="pkg/ios/LivePusherPro.framework/LivePusherPro"
