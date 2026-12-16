@@ -29,7 +29,9 @@ final class LPPWHIPPublisher: NSObject {
     private var videoSource: RTCVideoSource?
     private var videoTrack: RTCVideoTrack?
     private var audioTrack: RTCAudioTrack?
-    private let capturer = RTCVideoCapturer()
+    /// 只为满足 RTCVideoSource 的 capturer:didCaptureVideoFrame: 形参，
+    /// RTCVideoCapturer 没有无参构造，必须绑定 delegate（RTCVideoSource 本身遵守该协议）
+    private var capturer: RTCVideoCapturer?
 
     private var rawURL = ""
     private var whipLocation: String?
@@ -67,6 +69,7 @@ final class LPPWHIPPublisher: NSObject {
         let vs = f.videoSource()
         vs.adaptOutputFormat(toWidth: Int32(width), height: Int32(height), fps: Int32(fps))
         videoSource = vs
+        capturer = RTCVideoCapturer(delegate: vs)
         let vTrack = f.videoTrack(with: vs, trackId: "video0")
         videoTrack = vTrack
 
@@ -156,6 +159,7 @@ final class LPPWHIPPublisher: NSObject {
         videoTrack = nil
         audioTrack = nil
         videoSource = nil
+        capturer = nil
         factory = nil
     }
 
@@ -167,11 +171,11 @@ final class LPPWHIPPublisher: NSObject {
     }
 
     func pushVideo(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
-        guard started, let source = videoSource else { return }
+        guard started, let source = videoSource, let cap = capturer else { return }
         let buffer = RTCCVPixelBuffer(pixelBuffer: pixelBuffer)
         let ns = Int64(max(0, pts.seconds) * 1_000_000_000)
         let frame = RTCVideoFrame(buffer: buffer, rotation: ._0, timeStampNs: ns)
-        source.capturer(capturer, didCaptureVideoFrame: frame)
+        source.capturer(cap, didCaptureVideoFrame: frame)
         pushFrames += 1
     }
 

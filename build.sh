@@ -137,21 +137,39 @@ else
   echo "HaishinKit 为静态库，已链入主 framework"
 fi
 
-# WebRTC 是 SPM 的 binaryTarget（stasel/WebRTC），下载产物落在 DerivedData 的
-# SourcePackages/artifacts 下。它是动态库，必须和主 framework 一起放进 nativeplugins，
-# 否则运行时 dyld 找不到 @rpath/WebRTC.framework，App 直接启动崩溃。
-WEBRTC_XC="$(find build -type d -name 'WebRTC.xcframework' 2>/dev/null | head -1)"
-if [ -n "$WEBRTC_XC" ]; then
-  if [ -d "$WEBRTC_XC/ios-arm64/WebRTC.framework" ]; then
-    cp -R "$WEBRTC_XC/ios-arm64/WebRTC.framework" pkg/ios/
-    echo "WebRTC 已打包：$(du -sh pkg/ios/WebRTC.framework | cut -f1)（动态库，随 framework 一起交付）"
-  else
-    echo "::error::WebRTC.xcframework 里没有 ios-arm64 slice，路径：$WEBRTC_XC"
-    ls -la "$WEBRTC_XC" || true
-    exit 1
-  fi
+# WebRTC 是 SPM 的 binaryTarget（stasel/WebRTC）。它是动态库，
+# 运行期必须能被宿主按 @rpath 找到，所以要和主 framework 一起放进 nativeplugins。
+# Xcode 有可能把它内嵌进 LivePusherPro.framework/Frameworks/，那样 uni-app 打基座时
+# 嵌套签名容易出问题，这里统一「取出并平铺」，保证最终只有一份、且是平级放置。
+WEBRTC_FW=""
+EMBED_FW="$OUT/LivePusherPro.framework/Frameworks/WebRTC.framework"
+if [ -d "$EMBED_FW" ]; then
+  cp -R "$EMBED_FW" pkg/ios/
+  rm -rf "$EMBED_FW"
+  rmdir "$OUT/LivePusherPro.framework/Frameworks" 2>/dev/null || true
+  WEBRTC_FW="pkg/ios/WebRTC.framework"
+  echo "WebRTC 原本内嵌在主 framework 里，已取出改为平铺"
 else
-  echo "::error::没找到 WebRTC.xcframework，检查 project.yml 的 packages.WebRTC 是否解析成功"
+  for cand in "$OUT/WebRTC.framework"; do
+    [ -d "$cand" ] && WEBRTC_FW="$cand"
+  done
+  if [ -z "$WEBRTC_FW" ]; then
+    WEBRTC_XC="$(find build -type d -name 'WebRTC.xcframework' 2>/dev/null | head -1)"
+    if [ -n "$WEBRTC_XC" ] && [ -d "$WEBRTC_XC/ios-arm64/WebRTC.framework" ]; then
+      cp -R "$WEBRTC_XC/ios-arm64/WebRTC.framework" pkg/ios/
+      WEBRTC_FW="pkg/ios/WebRTC.framework"
+    fi
+  fi
+fi
+
+if [ -n "$WEBRTC_FW" ]; then
+  if [ "$WEBRTC_FW" != "pkg/ios/WebRTC.framework" ]; then
+    cp -R "$WEBRTC_FW" pkg/ios/
+  fi
+  echo "WebRTC 已打包：$(du -sh pkg/ios/WebRTC.framework | cut -f1)"
+else
+  echo "::error::没找到 WebRTC.framework，检查 project.yml 的 packages.WebRTC 是否解析成功"
+  find build -maxdepth 6 -name "WebRTC*" 2>/dev/null | head -10 || true
   exit 1
 fi
 
