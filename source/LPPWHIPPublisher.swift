@@ -100,8 +100,8 @@ final class LPPWHIPPublisher: NSObject {
         }
         pc = conn
 
-        conn.add(vTrack, streamIds: ["lpp"])
-        conn.add(aTrack, streamIds: ["lpp"])
+        _ = conn.add(vTrack, streamIds: ["lpp"])
+        _ = conn.add(aTrack, streamIds: ["lpp"])
 
         // 5. 生成 offer
         conn.offer(for: constraints) { [weak self] sdp, error in
@@ -182,18 +182,20 @@ final class LPPWHIPPublisher: NSObject {
     // MARK: - WHIP 信令
 
     private func waitIceGathering(_ conn: RTCPeerConnection, done: @escaping () -> Void) {
+        // 不能用 Timer.scheduledTimer：setLocalDescription 的 completion 不保证在主线程，
+        // 落在 WebRTC 的 signaling thread 时那边没有 RunLoop，定时器永远不触发，
+        // offer 就永远发不出去。改成 main 队列轮询，不依赖 RunLoop。
         let deadline = Date().addingTimeInterval(2.0)
-        var fired = false
         iceTimer?.invalidate()
-        iceTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
-            if fired { timer.invalidate(); return }
+        iceTimer = nil
+        func poll() {
             if conn.iceGatheringState == .complete || Date() > deadline {
-                fired = true
-                timer.invalidate()
-                self?.iceTimer = nil
-                DispatchQueue.main.async { done() }
+                done()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll() }
             }
         }
+        DispatchQueue.main.async { poll() }
     }
 
     private func postOffer() {
@@ -237,7 +239,10 @@ final class LPPWHIPPublisher: NSObject {
                 if let e = e {
                     self.fail("answer 应用失败：\(e.localizedDescription)")
                 } else {
-                    self.onState?("whip", 0, "answer 已应用，等待 ICE")
+                    // setRemoteDescription 的回调同样不在主线程，状态上报要拉回来
+                    DispatchQueue.main.async {
+                        self.onState?("whip", 0, "answer 已应用，等待 ICE")
+                    }
                 }
             }
         }.resume()
@@ -302,7 +307,8 @@ extension LPPWHIPPublisher: RTCPeerConnectionDelegate {
                     self.onState?("pushing", 0, "WebRTC 推流中")
                 }
             case .disconnected:
-                self.onState?("warning", -7, "WebRTC 弱网")
+                // -8 弱网：ICE 还可能在内部重连回来，不算失败
+                self.onState?("warning", -8, "WebRTC 弱网")
             case .failed:
                 self.started = false
                 self.onState?("warning", -7, "WebRTC ICE 失败")

@@ -334,7 +334,14 @@ public class LPPEngine: NSObject {
                 self.whip?.stop()
                 let w = LPPWHIPPublisher()
                 w.onState = { [weak self] kind, code, msg in
-                    self?.postState(kind, code, msg)
+                    guard let self = self else { return }
+                    // -7 是 WHIP 不可恢复的失败（鉴权失败 / ICE 失败 / SDP 被拒）。
+                    // 不清掉 isPushing 的话，界面会一直显示「推流中」，健康检查还会每 5 秒刷一次警告。
+                    // -8 是弱网，ICE 可能自己连回来，只上报不动状态。
+                    if code == -7 {
+                        self.isPushing = false
+                    }
+                    self.postState(kind, code, msg)
                 }
                 self.whip = w
                 self.isPushing = true
@@ -347,7 +354,10 @@ public class LPPEngine: NSObject {
                         width: spec.width,
                         height: spec.height,
                         fps: spec.fps,
-                        bitrateKbps: spec.bitrate) { result in
+                        bitrateKbps: spec.bitrate) { [weak self] result in
+                    // 连 offer 都没建起来（地址格式错 / PeerConnection 创建失败）就退回未推流状态
+                    let code = (result["code"] as? Int) ?? 0
+                    if code != 0 { self?.isPushing = false }
                     completion(result)
                 }
                 return
