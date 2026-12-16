@@ -240,10 +240,12 @@ final class LPPBeautyPipeline {
                 let w = r.width * 1.22
                 let h = r.height * 1.42
                 let cy = cyTop - r.height * 0.10
-                let x = max(0, cx - w / 2)
-                let y = max(0, cy - h / 2)
-                return SIMD4<Float>(Float(x), Float(y),
-                                    Float(min(w, 1 - x)), Float(min(h, 1 - y)))
+                // 位置和宽高都不再夹进 0~1。
+                // 高倍变焦（3x~5x）时人脸会占满画面，Vision 框经 1.22 / 1.42 外扩后必然越界；
+                // 旧写法 max(0, ...) 加 min(w, 1-x) 会把越界部分削掉，
+                // 椭圆被压成半圆，遮罩边界立刻从画面里浮出来 —— 正是要消掉的那个"框"。
+                // 保持真实比例，越界部分交给 shader：p 落到 0~1 之外时 d>1，遮罩自然是 0。
+                return SIMD4<Float>(Float(cx - w / 2), Float(cy - h / 2), Float(w), Float(h))
             }
             self.faceLock.lock(); self.faceRects = Array(rects); self.lastFaceCount = rects.count; self.faceLock.unlock()
         }
