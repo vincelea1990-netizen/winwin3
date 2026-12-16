@@ -36,9 +36,18 @@ static const float kLPPInt16Scale = 32768.0f;
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _enabled = YES;
+        // 默认开。用户关过就记住，重启 App 保持上次的选择。
+        NSNumber *saved = [[NSUserDefaults standardUserDefaults] objectForKey:@"LPPNoiseSuppressionEnabled"];
+        _enabled = (saved == nil) ? YES : [saved boolValue];
     }
     return self;
+}
+
+- (void)setEnabled:(BOOL)enabled {
+    if (_enabled == enabled) return;
+    _enabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setObject:@(enabled) forKey:@"LPPNoiseSuppressionEnabled"];
+    NSLog(@"[LivePusherPro] AI 降噪 %@", enabled ? @"已开启" : @"已关闭");
 }
 
 - (void)dealloc {

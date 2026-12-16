@@ -7,6 +7,7 @@
 //
 
 #import "LivePusherProModule.h"
+#import "LPPNoiseSuppressor.h"
 
 // Swift 侧已用 @objc(LPPEngine) 固定了 ObjC 名字，这里手写声明即可，
 // 不再依赖 Xcode 自动生成的 LivePusherPro-Swift.h（云编译里该头不参与编译顺序）。
@@ -168,6 +169,21 @@ UNI_EXPORT_METHOD(@selector(setBeauty:callback:))
     [[LPPEngine shared] setBeauty:(options ?: @{}) completion:^(NSDictionary<NSString *,id> *result) {
         if (callback) callback(result, NO);
     }];
+}
+
+// AI 降噪总开关。状态存在原生 NSUserDefaults 里，重启 App 保持。
+// 这里不经过 LPPEngine：降噪只影响采集回调，跟推流状态没有耦合。
+UNI_EXPORT_METHOD(@selector(setNoiseSuppression:callback:))
+- (void)setNoiseSuppression:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
+    BOOL on = [options[@"enabled"] boolValue];
+    [LPPNoiseSuppressor shared].enabled = on;
+    if (callback) callback(@{@"code": @0, @"enabled": @(on)}, NO);
+}
+
+UNI_EXPORT_METHOD(@selector(getNoiseSuppression:callback:))
+- (void)getNoiseSuppression:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
+    BOOL on = [LPPNoiseSuppressor shared].isEnabled;
+    if (callback) callback(@{@"code": @0, @"enabled": @(on)}, NO);
 }
 
 UNI_EXPORT_METHOD(@selector(setQuality:callback:))
