@@ -765,7 +765,19 @@ public class LPPEngine: NSObject {
             guard let self = self, let device = self.currentDevice else { DispatchQueue.main.async { completion(["code": -1]) }; return }
             let r = self.zoomRange(for: device)
             let base = self.baseZoom(for: device)
-            DispatchQueue.main.async { completion(["code": 0, "min": Double(r.min), "max": Double(r.max), "optical": Double(r.optical), "factor": Double(device.videoZoomFactor / base)]) }
+            var d: [String: Any] = ["code": 0,
+                                    "min": Double(r.min),
+                                    "max": Double(r.max),
+                                    "optical": Double(r.optical),
+                                    "factor": Double(device.videoZoomFactor / base)]
+            // upscale：传感器上采样门槛（同样换算成对外倍率）。过了这个点就是纯数码，
+            // 画质开始发软；optical 是"最后一个镜头切换点"，两者都回给前端做提示。
+            let upscale = device.videoZoomFactorUpscaleThreshold / base
+            d["upscale"] = Double(max(1.0, min(upscale, r.max)))
+            // 诊断：真实机型镜头组合与最大可达倍率，现场一眼能看出有没有真切到长焦
+            d["deviceType"] = device.deviceType.rawValue
+            d["maxRaw"] = Double(device.maxAvailableVideoZoomFactor / base)
+            DispatchQueue.main.async { completion(d) }
         }
     }
 
@@ -1021,6 +1033,16 @@ public class LPPEngine: NSObject {
         currentDevice = device
         try device.lockForConfiguration()
         applyBestFormat(device)
+        // 虚拟多摄（DualWide / Triple / Dual）默认按"自动切镜头"工作，但这套自动切换
+        // 一旦碰上锁帧率、格式受限、防抖组合等情况就会被系统静默关掉，退回单镜头 +
+        // 纯数码裁切：主播拉 2x、3x 看到的全是糊的，主观上就是"只有数码放大"。
+        // iOS 15 起可以显式声明允许跨镜头切换，这里补上（deploymentTarget 已是 15.0）。
+        if device.deviceType == .builtInDualWideCamera
+            || device.deviceType == .builtInTripleCamera
+            || device.deviceType == .builtInDualCamera {
+            device.setPrimaryConstituentDeviceSwitchingBehavior(.auto,
+                                                               restrictedSwitchingBehaviorConditions: [])
+        }
         // 开播默认落到主摄（1x）。虚拟多摄的 videoZoomFactor=1.0 是超广角，
         // 不在这儿推上来，画面就会一直偏广、边缘拉伸。
         let base = baseZoom(for: device)
@@ -1482,16 +1504,32 @@ public class LPPEngine: NSObject {
     }
 
     /// 返回对外语义的倍率区间：1.0 = 主摄，0.5 = 超广角，上限 5x。
+    /// max 仍给到 5x（"隔桌看货"要拉得动），optical 单独回报最后一档镜头切换倍率：
+    /// 越过它以后就是当前镜头的数码裁切，前端据此提示"数码"，由主播自己取舍画质。
     private func zoomRange(for device: AVCaptureDevice) -> (min: CGFloat, max: CGFloat, optical: CGFloat) {
         let base = baseZoom(for: device)
         let minF = max(device.minAvailableVideoZoomFactor / base, 0.5)
         // 上限 5x，但不能超过设备自己允许的最大 zoom：个别机型在选定格式下
         // maxAvailableVideoZoomFactor 只有 3~4，这里报 5 出去，前端会以为拉得动，
         // 实际写到设备上被静默截断。
-        // device 的 videoZoomFactorUpscaleThreshold 只作参考：超过它以后是纯数码裁切，
-        // 1080p 输出会明显发软，但"隔桌看货"仍然有用，这个取舍交给主播。
         let maxByDevice = device.maxAvailableVideoZoomFactor / base
-        return (minF, max(1.0, min(5.0, maxByDevice)), 1.0)
+        let maxF = max(1.0, min(5.0, maxByDevice))
+        return (minF, maxF, lastOpticalZoom(for: device, limit: maxF))
+    }
+
+    /// 最后一档光学切换倍率（对外语义，已除以基准）。
+    /// 虚拟多摄靠切物理镜头最多能做到这里，再往上就是当前镜头的数码裁切。
+    /// 单摄设备没有切换点，恒为 1.0。
+    private func lastOpticalZoom(for device: AVCaptureDevice, limit: CGFloat) -> CGFloat {
+        guard device.deviceType == .builtInDualWideCamera
+            || device.deviceType == .builtInTripleCamera
+            || device.deviceType == .builtInDualCamera else { return 1.0 }
+        let base = baseZoom(for: device)
+        let points = device.virtualDeviceSwitchOverVideoZoomFactors
+            .compactMap { ($0 as? NSNumber)?.doubleValue }
+            .map { CGFloat($0) / base }
+            .filter { $0 > 1.01 && $0 <= limit + 0.001 }
+        return points.max() ?? 1.0
     }
 
     /// rtmp://host/app/stream?txSecret=..&txTime=.. → connect: rtmp://host/app, streamName: stream?txSecret=..&txTime=..
