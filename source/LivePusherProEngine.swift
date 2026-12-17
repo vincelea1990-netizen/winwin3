@@ -118,6 +118,8 @@ public class LPPEngine: NSObject {
 
     /// 自建采集（原始帧送给美颜管线）
     private let capture = LPPCapture()
+    /// 回到前台时自动拉起采集（切后台被系统停掉的那一次，只有这里能救回来）
+    private var foregroundObserver: NSObjectProtocol?
     /// 美颜 + 预览渲染（Swift-only 类型，标记 @nonobjc 避免 @objcMembers 推断报错）
     @nonobjc private let pipeline = LPPBeautyPipeline()
     private var currentDevice: AVCaptureDevice?
@@ -141,6 +143,9 @@ public class LPPEngine: NSObject {
 
     private var focusLocked = false
     private var exposureTimer: Timer?
+    /// 主播手动设过的曝光补偿。非 nil 时曝光保护定时器不再插手，
+    /// 否则每 8 秒一次的过曝保护会把主播刚拖好的值改回去（表现为"曝光拖了没反应"）。
+    private var manualExposureBias: Float?
     // Torch 与曝光保护会修改同一 AVCaptureDevice；统一排队，避免并发抢设备配置锁。
     private let cameraConfigQueue = DispatchQueue(label: "cc.livehub.lpp.camera-config")
     /// 推流用的图像格式描述（避免每帧重建）
@@ -262,6 +267,28 @@ public class LPPEngine: NSObject {
                 let onTop = (options["onTop"] as? NSNumber)?.boolValue ?? false
                 self.installPreviewView(rect: LPPEngine.rectFromOptions(options), onTop: onTop)
                 self.wireFrames()
+                // 采集会话事件：切后台/来电/被系统抢占会触发 interrupted，
+                // 回前台或系统释放后触发 resumed。以前这条链路完全静默，主播根本不知道已经断流。
+                self.capture.onSessionEvent = { [weak self] ev in
+                    guard let self = self else { return }
+                    NSLog("[LivePusherPro] 采集会话事件 %@", ev)
+                    if ev == "resumed" {
+                        self.postState("interruptionEnded", 0, "相机已恢复")
+                    } else if ev == "runtimeError" {
+                        self.postState("warning", -6, "相机异常，正在重启")
+                    } else {
+                        self.postState("interrupted", -4, "相机被打断（切后台/来电），画面已暂停")
+                    }
+                }
+                if self.foregroundObserver == nil {
+                    self.foregroundObserver = NotificationCenter.default.addObserver(
+                        forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                        guard let self = self, self.isPreviewing else { return }
+                        NSLog("[LivePusherPro] 回到前台，重启采集")
+                        self.capture.start()
+                        self.postState("interruptionEnded", 0, "回到前台，相机已重启")
+                    }
+                }
                 self.capture.start()
                 self.isPreviewing = true
                 self.configureContinuousAutofocus()
@@ -768,6 +795,8 @@ public class LPPEngine: NSObject {
                 if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
                 let value = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
                 device.setExposureTargetBias(value, completionHandler: nil)
+                // 拖回 0 视为交还自动曝光，恢复过曝保护；否则记住手动值，让保护别再覆盖
+                self?.manualExposureBias = abs(value) < 0.05 ? nil : value
                 DispatchQueue.main.async { completion(["code": 0, "bias": Double(value)]) }
             } catch { DispatchQueue.main.async { completion(["code": -1, "msg": error.localizedDescription]) } }
         }
@@ -1048,6 +1077,8 @@ public class LPPEngine: NSObject {
                 try device.lockForConfiguration(); defer { device.unlockForConfiguration() }
                 if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
                 if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+                // 点按对焦会把曝光模式切回 autoExpose 并清掉补偿，这里把主播手动设过的值补回去
+                if let bias = self?.manualExposureBias { device.setExposureTargetBias(bias, completionHandler: nil) }
             } catch { NSLog("[LivePusherPro] 连续对焦设置失败: %@", error.localizedDescription) }
         }
     }
@@ -1059,6 +1090,8 @@ public class LPPEngine: NSObject {
             guard let self = self else { return }
             self.cameraConfigQueue.async { [weak self] in
                 guard let self = self, let device = self.currentDevice else { return }
+                // 主播手动调过曝光就完全交给主播，保护逻辑不再改写入参
+                guard self.manualExposureBias == nil else { return }
                 guard device.exposureMode == .continuousAutoExposure else { return }
                 do {
                     try device.lockForConfiguration()

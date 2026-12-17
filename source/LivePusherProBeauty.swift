@@ -373,7 +373,42 @@ final class LPPCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// 每帧回调：原始 pixelBuffer + 时间戳
     var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
 
+    /// 采集会话事件：interrupted / resumed / runtimeError。
+    /// 以前这套只挂在 HaishinKit 的 IOStream 上，而我们用的是自建采集器，
+    /// 那两个回调永远不会触发 —— 表现就是切后台/退到桌面后采集停了，
+    /// 插件既不上报、也不重启，主播完全不知道已经断流。
+    var onSessionEvent: ((String) -> Void)?
+    private var sessionObservers: [NSObjectProtocol] = []
+
+    deinit {
+        sessionObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    private func observeSessionOnce() {
+        guard sessionObservers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        sessionObservers.append(nc.addObserver(forName: AVCaptureSession.wasInterruptedNotification,
+                                               object: session, queue: .main) { [weak self] note in
+            let reason = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int) ?? -1
+            NSLog("[LivePusherPro] 采集会话被打断 reason=%d", reason)
+            self?.onSessionEvent?("interrupted")
+        })
+        sessionObservers.append(nc.addObserver(forName: AVCaptureSession.interruptionEndedNotification,
+                                               object: session, queue: .main) { [weak self] _ in
+            NSLog("[LivePusherPro] 采集会话打断结束，尝试重启")
+            self?.onSessionEvent?("resumed")
+            self?.start()
+        })
+        sessionObservers.append(nc.addObserver(forName: .AVCaptureSessionRuntimeError,
+                                               object: session, queue: .main) { [weak self] _ in
+            NSLog("[LivePusherPro] 采集会话运行时错误，尝试重启")
+            self?.onSessionEvent?("runtimeError")
+            self?.start()
+        })
+    }
+
     func attach(device: AVCaptureDevice) throws {
+        observeSessionOnce()
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
