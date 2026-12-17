@@ -1503,17 +1503,18 @@ public class LPPEngine: NSObject {
         return CGFloat(first)
     }
 
-    /// 返回对外语义的倍率区间：1.0 = 主摄，0.5 = 超广角，上限 5x。
-    /// max 仍给到 5x（"隔桌看货"要拉得动），optical 单独回报最后一档镜头切换倍率：
-    /// 越过它以后就是当前镜头的数码裁切，前端据此提示"数码"，由主播自己取舍画质。
+    /// 返回对外语义的倍率区间：1.0 = 主摄，0.5 = 超广角，上限 3x。
+    /// 上限收到 3x：再往上（4x、5x）在任何机型上都是纯数码裁切，1080p 输出一拉就糊，
+    /// 主播看着像是"只有数码放大"。3x 以内还能吃到长焦镜头或至少保住可看画质。
+    /// optical 单独回报最后一档镜头切换倍率，越过它就是数码，前端据此提示。
     private func zoomRange(for device: AVCaptureDevice) -> (min: CGFloat, max: CGFloat, optical: CGFloat) {
         let base = baseZoom(for: device)
         let minF = max(device.minAvailableVideoZoomFactor / base, 0.5)
-        // 上限 5x，但不能超过设备自己允许的最大 zoom：个别机型在选定格式下
-        // maxAvailableVideoZoomFactor 只有 3~4，这里报 5 出去，前端会以为拉得动，
+        // 上限 3x，但不能超过设备自己允许的最大 zoom：个别机型在选定格式下
+        // maxAvailableVideoZoomFactor 只有 2~3，这里报 3 出去，前端会以为拉得动，
         // 实际写到设备上被静默截断。
         let maxByDevice = device.maxAvailableVideoZoomFactor / base
-        let maxF = max(1.0, min(5.0, maxByDevice))
+        let maxF = max(1.0, min(3.0, maxByDevice))
         return (minF, maxF, lastOpticalZoom(for: device, limit: maxF))
     }
 
