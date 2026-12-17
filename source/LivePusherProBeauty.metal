@@ -63,6 +63,7 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     float aspect = max(geom.x, 0.0001);
     float2 uvc = float2(uv.x * aspect, uv.y);
     float faceMask = 0.0;
+    float dMin = 1e9;          // 最近一张脸的归一化椭圆距离，美白要按它做"框外软尾"
     for (uint i = 0; i < faceCount; ++i) {
         float4 f = faces[i];
         float2 fc = float2(f.x * aspect, f.y);
@@ -73,11 +74,14 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
         // 等于遮罩在脸框边缘还剩 0.78 的强度，一直往外延伸到 0.45 个脸宽才归零。
         // 那一片正好落在背景和头发上，和框内的脸形成一条完整的椭圆轮廓，
         // 就是线上反馈的"框很明显"。
-        // 现在乘 2 把 (p-0.5) 归一化到 [-1,1]，让 d=1 精确等于椭圆边界：
-        // 遮罩刚性归零在脸框上，框外一个像素都不碰。过渡带占半径 45%，边缘看不出。
+        // 现在乘 2 把 (p-0.5) 归一化到 [-1,1]，让 d=1 精确等于椭圆边界。
+        // 磨皮遮罩走 0.42~1.05：内侧满强度，到框边刚好归零，磨皮本身有纹理变化掩盖边界；
+        // 美白另用一套更宽的遮罩（见下面的 maskBeauty）。
         float2 q = (p - float2(0.5, 0.50)) * 2.0;
         float d = length(q * float2(1.0, 1.08));
-        float m = 1.0 - smoothstep(0.55, 1.0, d);
+        dMin = min(dMin, d);
+        // 磨皮用紧遮罩：到框边正好归零。
+        float m = 1.0 - smoothstep(0.42, 1.05, d);
         // 眼嘴降权整段删掉。磨皮下线后它唯一的后果是：
         // 眼睛和嘴唇周围留一圈"没被提亮"的暗斑，远看像一个环。
         faceMask = max(faceMask, m);
@@ -108,6 +112,19 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     float mask = hasFace ? (faceMask * skinSoft) : (skin * 0.45);
     mask *= band;
 
+    // ── 美白专用遮罩 ─────────────────────────────────────────────
+    // 磨皮只在脸内做不出问题（纹理变化会把边界糊住），但美白是纯粹的亮度提升，
+    // 一旦严格限定在脸框里，脸缘就会以"一圈更亮的皮肤"的形式浮出来 ——
+    // 线上反馈的"开美白后人脸旁边一圈很明显"就是它。
+    // 这里的处理：过渡带从 0.42~1.05 拉到 0.30~1.45（跨出框外 45%），
+    // 并且脸外保留 0.30 的底噪美白（再用肤色调制），把脸内外的落差从 100% 压到 70% 以内，
+    // 椭圆边界在任何背景上都不再成形。
+    float maskBeauty = mask;
+    if (hasFace) {
+        float mWide = 1.0 - smoothstep(0.30, 1.45, dMin);
+        maskBeauty = (0.30 + 0.70 * mWide) * mix(0.72, 1.0, clamp(skin, 0.0, 1.0)) * band;
+    }
+
     // ── 双尺度双边模糊（只在需要时才算） ───────────────────────
     // Vue 侧已去掉磨皮滑块，默认 beauty.x=0；这时整段采样直接跳过，
     // 1080p 每帧省掉十几次纹理读取，iPhone 11 也更省电更凉。
@@ -134,13 +151,14 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     // 直接加白会把肤色冲成灰白；这里先提亮度 y，再按比例缩回 RGB（色相、饱和度不变），
     // 最后补一点向亮度的混合，避免高饱和肤色被拉得更艳。
     float wAmt = clamp(beauty.y, 0.0, 1.0);
-    if (wAmt > 0.0001 && mask > 0.0001) {
+    if (wAmt > 0.0001 && maskBeauty > 0.0001) {
         float rolloff = 1.0 - smoothstep(0.58, 0.96, lum);
-        float gain = wAmt * mask * (0.055 + 0.135 * rolloff);
+        // 增益同步下调：宽遮罩把作用面积放大了，幅度不变会整体发白
+        float gain = wAmt * maskBeauty * (0.045 + 0.105 * rolloff);
         float y2 = lum + gain * (1.0 - lum * 0.85);
         float ratio = clamp(y2 / max(lum, 0.0008), 0.90, 1.60);
         c.rgb = c.rgb * ratio;
-        c.rgb = mix(c.rgb, float3(y2), clamp(wAmt * mask * 0.10, 0.0, 0.20));
+        c.rgb = mix(c.rgb, float3(y2), clamp(wAmt * maskBeauty * 0.10, 0.0, 0.20));
     }
 
     // ── 亮度档位：gamma 曲线提亮，保色相、不冲高光 ─────────────
