@@ -772,7 +772,8 @@ public class LPPEngine: NSObject {
                                     "factor": Double(device.videoZoomFactor / base)]
             // upscale：传感器上采样门槛（同样换算成对外倍率）。过了这个点就是纯数码，
             // 画质开始发软；optical 是"最后一个镜头切换点"，两者都回给前端做提示。
-            let upscale = device.videoZoomFactorUpscaleThreshold / base
+            // 注意这个门槛挂在 activeFormat 上，不是 AVCaptureDevice 本身。
+            let upscale = device.activeFormat.videoZoomFactorUpscaleThreshold / base
             d["upscale"] = Double(max(1.0, min(upscale, r.max)))
             // 诊断：真实机型镜头组合与最大可达倍率，现场一眼能看出有没有真切到长焦
             d["deviceType"] = device.deviceType.rawValue
