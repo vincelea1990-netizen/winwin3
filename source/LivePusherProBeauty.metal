@@ -99,8 +99,10 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     // 用 0.45~0.60 的软过渡切掉，翡翠（绿主导）、钻石（近中性）本来就判不进皮肤。
     float mx = max(max(r, g), b);
     float mn = min(min(r, g), b);
-    float sat = (mx - mn) / max(mx, 0.001);
-    skin *= 1.0 - smoothstep(0.45, 0.60, sat);
+    // 注意变量名不能叫 sat：181 行以后已经用 sat 表示 color.y 的饱和度档位，
+    // 同一函数重复声明会直接编译失败（2026-12-18 云端构建踩过）。
+    float skinSat = (mx - mn) / max(mx, 0.001);
+    skin *= 1.0 - smoothstep(0.45, 0.60, skinSat);
     float lum = lumaOf(c);
     // 高光压制放宽：直播间打光强，额头和鼻梁的 lum 经常超过 0.72，
     // 旧阈值会把脸上最亮的几块直接踢出遮罩，留下"中间不亮、四周亮"的花脸，
