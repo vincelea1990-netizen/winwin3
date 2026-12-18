@@ -63,7 +63,6 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     float aspect = max(geom.x, 0.0001);
     float2 uvc = float2(uv.x * aspect, uv.y);
     float faceMask = 0.0;
-    float dMin = 1e9;          // 最近一张脸的归一化椭圆距离，美白要按它做"框外软尾"
     for (uint i = 0; i < faceCount; ++i) {
         float4 f = faces[i];
         float2 fc = float2(f.x * aspect, f.y);
@@ -79,9 +78,10 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
         // 美白另用一套更宽的遮罩（见下面的 maskBeauty）。
         float2 q = (p - float2(0.5, 0.50)) * 2.0;
         float d = length(q * float2(1.0, 1.08));
-        dMin = min(dMin, d);
-        // 磨皮用紧遮罩：到框边正好归零。
-        float m = 1.0 - smoothstep(0.42, 1.05, d);
+        // 超宽过渡：从脸心缓慢衰减，到 1.55 倍框才归零。
+        // 它现在只负责"脸内多给一点"，不再圈定处理区域，
+        // 所以即便边缘仍有变化，也不会勾出椭圆。
+        float m = 1.0 - smoothstep(0.10, 1.55, d);
         // 眼嘴降权整段删掉。磨皮下线后它唯一的后果是：
         // 眼睛和嘴唇周围留一圈"没被提亮"的暗斑，远看像一个环。
         faceMask = max(faceMask, m);
@@ -93,41 +93,36 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
     float skin = smoothstep(0.005, 0.11, r - b)
                * smoothstep(0.005, 0.16, r - g + 0.035)
                * smoothstep(-0.02, 0.04, r * 0.96 - b);
+    // 饱和度上限：K 金 / 玫瑰金在 RGB 上和暖调皮肤几乎同号（r>g>b），
+    // 只看色差会被判成皮肤 —— 遮罩铺满全画面后，金手镯、金链子会跟着被磨、
+    // 被降锐化，珠宝直播这是硬伤。皮肤饱和度一般 0.2~0.45，纯金 0.5~0.7，
+    // 用 0.45~0.60 的软过渡切掉，翡翠（绿主导）、钻石（近中性）本来就判不进皮肤。
+    float mx = max(max(r, g), b);
+    float mn = min(min(r, g), b);
+    float sat = (mx - mn) / max(mx, 0.001);
+    skin *= 1.0 - smoothstep(0.45, 0.60, sat);
     float lum = lumaOf(c);
     // 高光压制放宽：直播间打光强，额头和鼻梁的 lum 经常超过 0.72，
     // 旧阈值会把脸上最亮的几块直接踢出遮罩，留下"中间不亮、四周亮"的花脸，
     // 那也是一圈边界感。现在只在接近纯白时才收，过渡也拉长。
     float band = smoothstep(0.0, 0.10, lum) * (1.0 - smoothstep(0.92, 1.0, lum));
 
-    // 有人脸 → 遮罩完全由上面的椭圆几何决定，不再当"勾轮廓"的开关用。
-    // 旧版和 skin 硬相乘，skin 在脸颊阴影、脖颈、暖光背景上会突然掉到 0，
-    // 和椭圆叠在一起就在脸缘切出碎边 —— 那是第二道边界。
-    // 现在 skin 降级成连续软权重（见下），只负责压住头发和背景，不负责切形状。
-    // 没人脸时才退回肤色彩帽（半强度）。
-    bool hasFace = faceCount > 0 && faceMask > 0.001;
-    // 椭圆内再用皮肤度做软权重：真皮肤 100%，头发/背景/框缘降到 65%。
-    // 注意是连续混合而非阈值切分，所以不会产生新的边界；
-    // 它的作用是压住"脸框外扩带进来的头发和背景"，不是用来勾轮廓。
-    float skinSoft = mix(0.65, 1.0, clamp(skin, 0.0, 1.0));
-    float mask = hasFace ? (faceMask * skinSoft) : (skin * 0.45);
-    mask *= band;
+    // 人脸只作为连续加成项（faceMask），不再当"勾轮廓"的开关用。
+    // 没检出人脸时 faceMask=0，mask 退化为纯肤色权重，全画面口径一致。
+    // 关键改动：遮罩不再是"框内 1 / 框外 0"。
+    // 基底 0.60 全画面按肤色生效，人脸只做最多 +0.34 的加成，
+    // 内外落差压到 34%，配合肤色权重，椭圆在画面上不成形。
+    float skinS = clamp(skin, 0.0, 1.0);
+    float mask = (0.60 + 0.34 * faceMask) * skinS * band;
 
     // ── 美白专用遮罩 ─────────────────────────────────────────────
-    // 磨皮只在脸内做不出问题（纹理变化会把边界糊住），但美白是纯粹的亮度提升，
-    // 一旦严格限定在脸框里，脸缘就会以"一圈更亮的皮肤"的形式浮出来 ——
-    // 线上反馈的"开美白后人脸旁边一圈很明显"就是它。
-    // 这里的处理：过渡带从 0.42~1.05 拉到 0.30~1.45（跨出框外 45%），
-    // 并且脸外保留 0.30 的底噪美白（再用肤色调制），把脸内外的落差从 100% 压到 70% 以内，
-    // 椭圆边界在任何背景上都不再成形。
-    float maskBeauty = mask;
-    if (hasFace) {
-        float mWide = 1.0 - smoothstep(0.30, 1.45, dMin);
-        maskBeauty = (0.30 + 0.70 * mWide) * mix(0.72, 1.0, clamp(skin, 0.0, 1.0)) * band;
-    }
+    // 美白是纯亮度提升，最怕"脸缘一圈更亮"。所以它和磨皮共用同一套
+    // 无边界权重，只把基底抬高一点、肤色调制收紧一点，避免整画面发白。
+    float maskBeauty = (0.62 + 0.32 * faceMask) * mix(0.82, 1.0, skinS) * band;
 
     // ── 双尺度双边模糊（只在需要时才算） ───────────────────────
-    // Vue 侧已去掉磨皮滑块，默认 beauty.x=0；这时整段采样直接跳过，
-    // 1080p 每帧省掉十几次纹理读取，iPhone 11 也更省电更凉。
+    // 磨皮滑块默认 0（beauty.x=0），此时 coarse 那段采样整段跳过；
+    // 主播拉起来才吃这块开销（1080p 每帧多十几次纹理读取，A13 以上无压力）。
     int r1 = max(2, int(round(min(W, H) / 360.0)));   // 1080p ≈ 3px：毛孔、细纹
     int r2 = r1 * 3;                                  // 1080p ≈ 9px：色块、灯斑
     float smoothAmt = clamp(beauty.x, 0.0, 1.0);
@@ -143,7 +138,8 @@ kernel void lppBeauty(texture2d<half, access::read> src [[texture(0)]],
         // 纹理越多（睫毛、发丝、金饰接口）越少磨，保住"看起来还在"的细节
         float detail = clamp(fabs(lum - lumaOf(soft)) * 10.0, 0.0, 1.0);
         // 上限 0.70：超过这个值，即使羽化再宽，脸颊和脖子之间也会被看出"换了一层皮"
-        float smoothMix = clamp(smoothAmt * mask * 0.62 * (1.0 - 0.50 * detail), 0.0, 0.70);
+        // 力度上限从 0.70 收到 0.62：珠宝直播宁可少磨一点，也不能把货磨糊
+        float smoothMix = clamp(smoothAmt * mask * 0.52 * (1.0 - 0.50 * detail), 0.0, 0.62);
         c.rgb = mix(c.rgb, soft.rgb, smoothMix);
     }
 

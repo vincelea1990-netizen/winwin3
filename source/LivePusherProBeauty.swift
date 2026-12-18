@@ -56,6 +56,13 @@ final class LPPBeautyPipeline {
     private var poolHeight = 0
     private var frameIndex = 0
     private var faceRects: [SIMD4<Float>] = []
+    /// 人脸框保持到什么时候（秒）。检测偶尔漏一帧时不立刻清空，
+    /// 否则遮罩会"闪一下"，这是"追踪感"最明显的来源之一。
+    private var faceHoldUntil: Double = 0
+    private let faceHoldSeconds: Double = 0.6
+    /// 指数平滑系数：0.28 + 单帧位移限速，让框"跟手但不跳"
+    private let faceEase: Float = 0.28
+    private let faceMaxStep: Float = 0.06
     private let visionQueue = DispatchQueue(label: "cc.livehub.lpp.vision", qos: .userInitiated)
     private let faceLock = NSLock()
     private var visionRunning = false
@@ -150,6 +157,10 @@ final class LPPBeautyPipeline {
         frameIndex += 1
         paramsLock.lock(); let beautyEnabled = params.enabled; paramsLock.unlock()
         if beautyEnabled && frameIndex % 5 == 1 { refreshFaces(source) }
+        // 保持窗口过期后清空：检测连续失败时框会自然淡出，而不是一直粘着不动
+        faceLock.lock()
+        if !faceRects.isEmpty && CFAbsoluteTimeGetCurrent() > faceHoldUntil { faceRects = []; lastFaceCount = 0 }
+        faceLock.unlock()
         guard let textureCache = textureCache, let device = device, let queue = queue,
               let kernel = pipeline else {
             // Safe passthrough if Metal is unavailable; never turn a camera frame white.
@@ -226,7 +237,7 @@ final class LPPBeautyPipeline {
             // 注意：VNDetectFaceRectanglesRequest 没有 maximumObservations 属性
             // （那是部分 Vision 请求才有的，写了直接编译失败）。数量在下面用 prefix(4) 限制。
             guard (try? VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]).perform([request])) != nil else {
-                self.faceLock.lock(); self.faceRects = []; self.lastFaceCount = 0; self.faceLock.unlock()
+                // 检测失败不清空：沿用上一帧的框，等保持窗口自然过期
                 return
             }
             let rects = (request.results ?? []).prefix(4).map { face -> SIMD4<Float> in
@@ -247,7 +258,33 @@ final class LPPBeautyPipeline {
                 // 保持真实比例，越界部分交给 shader：p 落到 0~1 之外时 d>1，遮罩自然是 0。
                 return SIMD4<Float>(Float(cx - w / 2), Float(cy - h / 2), Float(w), Float(h))
             }
-            self.faceLock.lock(); self.faceRects = Array(rects); self.lastFaceCount = rects.count; self.faceLock.unlock()
+            self.faceLock.lock()
+            let now = CFAbsoluteTimeGetCurrent()
+            if rects.isEmpty {
+                // 这一帧没检出：保持旧框，0.6 秒内不闪；超过窗口由 process() 清空
+                if !self.faceRects.isEmpty && now < self.faceHoldUntil { /* keep */ }
+                else { self.faceRects = []; self.lastFaceCount = 0 }
+            } else {
+                var out: [SIMD4<Float>] = []
+                for (i, r) in rects.enumerated() {
+                    if i < self.faceRects.count {
+                        let o = self.faceRects[i]
+                        var s = SIMD4<Float>(repeating: 0)
+                        for k in 0..<4 {
+                            let diff = r[k] - o[k]
+                            let step = max(-self.faceMaxStep, min(self.faceMaxStep, diff))
+                            s[k] = o[k] + diff * self.faceEase + step * (1 - self.faceEase) * 0.35
+                        }
+                        out.append(s)
+                    } else {
+                        out.append(r)
+                    }
+                }
+                self.faceRects = out
+                self.lastFaceCount = out.count
+            }
+            self.faceHoldUntil = now + self.faceHoldSeconds
+            self.faceLock.unlock()
         }
     }
 
